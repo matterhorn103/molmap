@@ -29,6 +29,8 @@
 //! edge that leads to a node with a depth that exceeds the max allowed depth
 //! still gets "explored", but the node is not visited.
 
+#![expect(unused)]
+
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
@@ -40,7 +42,7 @@ use crate::{
 
 /// The result of a step in a traversal.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum Step {
+pub(crate) enum Step {
     /// A previously unexplored edge to a previously unvisited child node has been
     /// explored and the child node visited.
     ///
@@ -387,7 +389,7 @@ fn default_edge_sort(graph: &AtomMap, node_item: &mut NodeQueueItem) {
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
-pub struct DepthFirst;
+pub(crate) struct DepthFirst;
 
 impl Strategy for DepthFirst {
     type Queue = DepthFirstStack;
@@ -400,7 +402,7 @@ impl Strategy for DepthFirst {
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
-pub struct BreadthFirst;
+pub(crate) struct BreadthFirst;
 
 impl Strategy for BreadthFirst {
     type Queue = BreadthFirstQueue;
@@ -432,17 +434,19 @@ impl Strategy for BreadthFirst {
 /// atoms, then other atoms by ascending atomic number, then pseudoatoms.
 #[derive(Debug)]
 #[allow(private_bounds)]
-pub struct Traversal<'m, S: Strategy> {
+pub(crate) struct Traversal<'m, S: Strategy> {
     graph: &'m AtomMap,
-    /// All visited nodes, whether partially or fully explored.
-    visited_nodes: HashSet<AnyAtomlike>,
-    explored_edges: HashSet<Bond>,
     /// The stack of nodes waiting to be explored.
     ///
     /// The next node to be explored is taken from the back, and nodes are added by
     /// pushing them onto the back.
     node_queue: S::Queue,
     max_depth: usize,
+    /// Edges that should be ignored and not explored.
+    skip_edges: Vec<Bond>,
+    /// All visited nodes, whether partially or fully explored.
+    visited_nodes: HashSet<AnyAtomlike>,
+    explored_edges: HashSet<Bond>,
 }
 
 #[allow(private_bounds)]
@@ -456,11 +460,11 @@ impl<'m, S: Strategy> Traversal<'m, S> {
     ///
     /// Fails if the graph does not contain any atoms or pseudoatoms at all, or if
     /// the root is not a member of the graph.
-    pub fn new<M>(map: &'m M, root: impl Atomlike, _strategy: S) -> Result<Self, Error>
+    pub(crate) fn new<M>(map: &'m M, root: impl Atomlike, _strategy: S) -> Result<Self, Error>
     where
         M: Map + Atomic,
     {
-        Self::with_max_depth(map, root, _strategy, usize::MAX)
+        Self::with_max_depth(map, root, _strategy, usize::MAX, &[])
     }
 
     /// Initializes a traversal of the graph from the indicated atom or pseudoatom
@@ -470,11 +474,12 @@ impl<'m, S: Strategy> Traversal<'m, S> {
     ///
     /// Fails if the graph does not contain any atoms or pseudoatoms at all, or if
     /// the root is not a member of the graph.
-    pub fn with_max_depth<M>(
+    pub(crate) fn with_max_depth<M>(
         map: &'m M,
         root: impl Atomlike,
         _strategy: S,
         max_depth: usize,
+        skip_edges: &[Bond],
     ) -> Result<Self, Error>
     where
         M: Map + Atomic,
@@ -485,19 +490,42 @@ impl<'m, S: Strategy> Traversal<'m, S> {
         }
         let mut traversal = Self {
             graph,
+            node_queue: S::Queue::with_capacity(<AtomMap as Stores<Atom>>::count(graph) / 2), // Be generous but assume at least half of nodes/atoms are pendant
+            max_depth,
+            skip_edges: skip_edges.to_vec(),
             visited_nodes: HashSet::with_capacity(
                 <AtomMap as Stores<Atom>>::count(graph)
                     + <AtomMap as Stores<Pseudoatom>>::count(graph),
             ),
             explored_edges: HashSet::with_capacity(<AtomMap as Stores<Bond>>::count(graph)),
-            node_queue: S::Queue::with_capacity(<AtomMap as Stores<Atom>>::count(graph) / 2), // Be generous but assume at least half of nodes/atoms are pendant
-            max_depth,
         };
         // Visit root, populate its queue so that we're ready to go
         let root = root.as_atomlike();
         traversal.visited_nodes.insert(root);
         traversal.queue_node(root, 0);
         Ok(traversal)
+    }
+
+    /// Initializes a traversal of the graph from the indicated atom or pseudoatom
+    /// that ignores the specified edges and doesn't explore them.
+    ///
+    /// The traversal has an implicit maximum depth of `usize::MAX` and is therefore
+    /// almost guaranteed to continue until the entire graph has been explored.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the graph does not contain any atoms or pseudoatoms at all, or if
+    /// the root is not a member of the graph.
+    pub(crate) fn skipping_edges<M>(
+        map: &'m M,
+        root: impl Atomlike,
+        _strategy: S,
+        skip_edges: &[Bond],
+    ) -> Result<Self, Error>
+    where
+        M: Map + Atomic,
+    {
+        Self::with_max_depth(map, root, _strategy, usize::MAX, skip_edges)
     }
 
     /// Returns the node at the front of the queue.
@@ -524,6 +552,10 @@ impl<'m, S: Strategy> Traversal<'m, S> {
             ResolvedAtomlike::Pseudoatom(pseudoatom) => &self.graph.data(pseudoatom).unwrap().bonds,
         };
         for &bond in outward_bonds {
+            // Skip bond if we have been specifically ordered to
+            if self.skip_edges.contains(&bond) {
+                continue;
+            }
             // Skip bond if it has already been explored (i.e. we came in to the
             // node that way)
             if self.explored_edges.contains(&bond) {
@@ -812,7 +844,7 @@ impl<'m, S: Strategy> Iterator for Traversal<'m, S> {
 
 /// The result of a step in a bidirectional traversal.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum BidirectionalStep {
+pub(crate) enum BidirectionalStep {
     /// A node has been visited after tracing a path to it from the initial node.
     VisitForwards {
         parent: AnyAtomlike,
@@ -850,7 +882,7 @@ pub enum BidirectionalStep {
 ///
 /// See [`Traversal`] for more details on how each individual traversal works.
 #[allow(private_bounds)]
-pub struct BidirectionalSearch<'m> {
+pub(crate) struct BidirectionalSearch<'m> {
     initial: AnyAtomlike,
     goal: AnyAtomlike,
     fwds: Traversal<'m, BreadthFirst>,
@@ -873,7 +905,35 @@ impl<'m> BidirectionalSearch<'m> {
     ///
     /// Fails if the graph does not contain any atoms or pseudoatoms at all, or if
     /// either root is not a member of the graph.
-    pub fn new<M>(map: &'m M, initial: impl Atomlike, goal: impl Atomlike) -> Result<Self, Error>
+    pub(crate) fn new<M>(
+        map: &'m M,
+        initial: impl Atomlike,
+        goal: impl Atomlike,
+    ) -> Result<Self, Error>
+    where
+        M: Map + Atomic,
+    {
+        Self::skipping_edges(map, initial, goal, &[])
+    }
+
+    /// Initializes a bidirectional search between the indicated atoms or pseudoatoms
+    /// that ignores the specified edges and doesn't explore them.
+    ///
+    /// The traversals have an implicit maximum depth of `usize::MAX` and are therefore
+    /// almost guaranteed to find a connecting path, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `initial == goal`.
+    ///
+    /// Fails if the graph does not contain any atoms or pseudoatoms at all, or if
+    /// either root is not a member of the graph.
+    pub(crate) fn skipping_edges<M>(
+        map: &'m M,
+        initial: impl Atomlike,
+        goal: impl Atomlike,
+        skip_edges: &[Bond],
+    ) -> Result<Self, Error>
     where
         M: Map + Atomic,
     {
@@ -887,8 +947,8 @@ impl<'m> BidirectionalSearch<'m> {
             let mut search = Self {
                 initial,
                 goal,
-                fwds: Traversal::new(map, initial, BreadthFirst)?,
-                bwds: Traversal::new(map, goal, BreadthFirst)?,
+                fwds: Traversal::skipping_edges(map, initial, BreadthFirst, skip_edges)?,
+                bwds: Traversal::skipping_edges(map, goal, BreadthFirst, skip_edges)?,
                 visited_fwds: HashMap::new(),
                 visited_bwds: HashMap::new(),
             };
@@ -1014,7 +1074,11 @@ impl<'m> Iterator for BidirectionalSearch<'m> {
 /// nodes in the queue, which helps to reduce the time required for negative
 /// results.
 #[allow(unused)]
-pub fn shortest_distance<M>(map: &M, initial: impl Atomlike, goal: impl Atomlike) -> Option<usize>
+pub(crate) fn shortest_distance<M>(
+    map: &M,
+    initial: impl Atomlike,
+    goal: impl Atomlike,
+) -> Option<usize>
 where
     M: Map + Atomic,
 {
@@ -1066,7 +1130,11 @@ where
 ///
 /// Fails if the search initialization fails (see [`BidirectionalSearch::new`]).
 #[allow(unused)]
-pub fn are_connected<M>(map: &M, initial: impl Atomlike, goal: impl Atomlike) -> Result<bool, Error>
+pub(crate) fn are_connected<M>(
+    map: &M,
+    initial: impl Atomlike,
+    goal: impl Atomlike,
+) -> Result<bool, Error>
 where
     M: Map + Atomic,
 {
@@ -1076,6 +1144,40 @@ where
         return Ok(true);
     }
     let mut search = BidirectionalSearch::new(map, initial, goal)?;
+    for step in search {
+        match step {
+            BidirectionalStep::MeetAtCommon { .. } => return Ok(true),
+            _ => continue,
+        }
+    }
+    Ok(false)
+}
+
+/// Determines if two nodes are connected using a bidirectional breadth-first search,
+/// not counting paths via the specified edges.
+///
+/// Similar to [`shortest_distance`], but returns `true` as soon as a path is found
+/// without bothering to ensure that it is the shortest path.
+///
+/// # Errors
+///
+/// Fails if the search initialization fails (see [`BidirectionalSearch::new`]).
+#[allow(unused)]
+pub(crate) fn are_connected_ignoring_edges<M>(
+    map: &M,
+    initial: impl Atomlike,
+    goal: impl Atomlike,
+    ignore_edges: &[Bond],
+) -> Result<bool, Error>
+where
+    M: Map + Atomic,
+{
+    let initial = initial.as_atomlike();
+    let goal = goal.as_atomlike();
+    if initial == goal {
+        return Ok(true);
+    }
+    let mut search = BidirectionalSearch::skipping_edges(map, initial, goal, ignore_edges)?;
     for step in search {
         match step {
             BidirectionalStep::MeetAtCommon { .. } => return Ok(true),
@@ -1643,7 +1745,7 @@ mod tests {
             // Delete the C1-C2 bond
             m.delete_bond("b9".parse()?);
             // Now repeat the tests above; should get some different results
-            // An atom is still connnected to itself
+            // An atom is still connected to itself
             assert!(are_connected(&m, c1, c1).unwrap());
             // C1 and C2 are of course now disconnected
             assert!(!are_connected(&m, c1, c2).unwrap());
@@ -1657,6 +1759,20 @@ mod tests {
             assert!(!are_connected(&m, c2, h1).unwrap());
             // Likewise for hydrogens at either end
             assert!(!are_connected(&m, h1, h10).unwrap());
+            Ok(())
+        }
+
+        #[test]
+        fn ignored_edge_doesnt_connect() -> Result<(), Error> {
+            let mut m: AtomMap = ron::from_str(PROPANE).unwrap();
+            let c1: AnyAtomlike = "a1".parse()?;
+            let c2: AnyAtomlike = "a5".parse()?;
+            // C1 and C2 shouldn't be considered connected if we don't count the
+            // bond between them
+            assert!(!are_connected_ignoring_edges(&m, c1, c2, &["b9".parse()?])?);
+            // Using the same function but ignoring a different bond changes the
+            // result back to true
+            assert!(are_connected_ignoring_edges(&m, c1, c2, &["b1".parse()?])?);
             Ok(())
         }
 
