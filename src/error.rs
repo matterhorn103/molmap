@@ -47,6 +47,11 @@ pub enum Error {
     /// Returned when parsing failed due to poorly formed string input.
     #[error("String could not be parsed")]
     Parse,
+    /// Returned when removal of an entity from a map was prevented, as it would
+    /// otherwise have caused a collection to fragment in a way that would break an
+    /// invariant.
+    #[error("Deleting this entity would cause an illegal fragmentation")]
+    Fragmentation(AnyEntity),
 }
 
 impl From<std::num::ParseIntError> for Error {

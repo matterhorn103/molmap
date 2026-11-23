@@ -213,40 +213,76 @@ impl MolMap {
 
 /// Methods for entity removal.
 impl MolMap {
+    /// Checks if removing the bond in question would cause a substituent or
+    /// molecule to fragment, breaking one of the invariants of a `MolMap`.
+    ///
+    /// This is infallible – returns `false` if the bond is not in the map.
+    pub(crate) fn bond_removal_would_fragment(&self, bond: Bond) -> bool {
+        todo!()
+    }
+
     /// Removes an atom from the map, as well as any bonds to it.
     ///
     /// Returns whether the atom was present in the map.
     ///
-    /// This is infallible – if the atom is not in the map, nothing changes.
-    #[expect(unused_variables)]
-    pub(crate) fn delete_atom(&mut self, atom: Atom) -> bool {
-        // if !self.contains(atom) {
-        //     return false;
-        // }
-        // // Make sure we always remove bonds first
-        // let bonds = self.data(atom).unwrap().bonds.clone();
-        // for bond in bonds {
-        //     self.delete_bond(bond);
-        // }
-        // // Remove from any collections
-        // if let Some(sub) = self.parent_substituent(atom) {
-        //     self.remove_from_substituent(sub, atom);
-        // }
-        // if let Some(mol) = self.parent_molecule(atom) {
-        //     self.remove_from_molecule(mol, atom);
-        // }
-        // // Now we can safely remove the atom itself without leaving dangling bonds
-        // self.atoms.remove(atom.into()).is_some() // Should always be `true`
-        todo!()
+    /// If the atom is not in the map, nothing changes.
+    ///
+    /// # Errors
+    ///
+    /// Fails if deleting the atom would result in fragmentation of a substituent or
+    /// molecule.
+    pub(crate) fn delete_atom(&mut self, atom: Atom) -> Result<bool, Error> {
+        if !self.contains(atom) {
+            return Ok(false);
+        }
+        // Make sure we always remove bonds first
+        let bonds = self.data(atom).unwrap().bonds.clone();
+        // Abort if removing any would cause fragmentation of a substituent or molecule
+        if bonds.iter().any(|b| self.bond_removal_would_fragment(*b)) {
+            return Err(Error::Fragmentation(atom.into()));
+        }
+        for bond in bonds {
+            self.delete_bond(bond)
+                .expect("We already confirmed this will not be an issue");
+        }
+        // Remove from its substituent
+        let sub = self
+            .atom_parents
+            .remove(atom.to_key())
+            .expect("An atom must be a member of a substituent for the duration of its existence");
+        let sub_data = self
+            .data_mut(sub)
+            .expect("A fundamental's parent should exist at least as long as it does");
+        let pos = sub_data
+            .atomlikes
+            .iter()
+            .position(|&x| x == atom.as_atomlike())
+            .expect("Parent-child relationship should always be correctly stored in both places");
+        sub_data.atomlikes.remove(pos);
+        if pos < sub_data.centres {
+            // Atom was one of the centres so update centre count
+            sub_data.centres -= 1;
+        }
+        if sub_data.atomlikes.is_empty() || sub_data.centres == 0 {
+            // Substituent is either empty or centreless and must be deleted
+            self.delete_substituent(sub);
+        }
+        // Finally remove the atom itself
+        Ok(self.inner.delete_atom(atom))
     }
 
     /// Removes a pseudoatom from the map, as well as any bonds to it.
     ///
     /// Returns whether the pseudoatom was present in the map.
     ///
-    /// This is infallible – if the pseudoatom is not in the map, nothing changes.
+    /// If the pseudoatom is not in the map, nothing changes.
+    ///
+    /// # Errors
+    ///
+    /// Fails if deleting the pseudoatom would result in fragmentation of a substituent
+    /// or molecule.
     #[expect(unused_variables)]
-    pub(crate) fn delete_pseudoatom(&mut self, pseudoatom: Pseudoatom) -> bool {
+    pub(crate) fn delete_pseudoatom(&mut self, pseudoatom: Pseudoatom) -> Result<bool, Error> {
         // if !self.contains(pseudoatom) {
         //     return false;
         // }
@@ -273,12 +309,17 @@ impl MolMap {
     ///
     /// If the bond is not in the map, nothing changes.
     ///
+    /// # Errors
+    ///
+    /// Fails if deleting the bond would result in fragmentation of a substituent or
+    /// molecule.
+    ///
     /// # Panics
     ///
     /// Panics if either of the bond's bonding partners does not exist (which
     /// should never be the case – bonds are last in, first out).
     #[expect(unused_variables)]
-    pub(crate) fn delete_bond(&mut self, bond: Bond) -> bool {
+    pub(crate) fn delete_bond(&mut self, bond: Bond) -> Result<bool, Error> {
         // if let Some(bond_data) = self.bonds.remove(bond.into()) {
         //     for bonding_partner in [bond_data.start, bond_data.end] {
         //         match bonding_partner.resolve() {
@@ -493,25 +534,53 @@ impl MolMap {
         Ok(members.into_iter())
     }
 
-    // /// Determines the substituent that contains the atom, pseudoatom, or bond, if any.
-    // pub(crate) fn parent_substituent(&self, fundamental: impl Fundamental) -> Option<Substituent> {
-    //     for (sub, sub_data) in self.substituents.iter() {
-    //         if sub_data.members.contains(&fundamental.as_fundamental()) {
-    //             return Some(sub.into());
-    //         }
-    //     }
-    //     None
-    // }
+    /// Determines the substituent that contains the atom, pseudoatom, or bond, if any.
+    pub(crate) fn parent_substituent(&self, fundamental: impl Fundamental) -> Option<Substituent> {
+        match Fundamental::to_resolved(fundamental) {
+            ResolvedFundamental::Atom(atom) => self.atom_parents.get(atom.to_key()).copied(),
+            ResolvedFundamental::Pseudoatom(pseudoatom) => {
+                self.pseudoatom_parents.get(pseudoatom.to_key()).copied()
+            }
+            ResolvedFundamental::Bond(bond) => {
+                // Two levels of Option nesting: first is the normal possibility that get
+                // might not find anything, the second is because a bond doesn't even have
+                // to have a parent if it is intermolecular
+                if let Some(Some(parent)) = self.bond_parents.get(bond.to_key()) {
+                    match parent.resolve() {
+                        ResolvedCollection::Substituent(substituent) => Some(substituent),
+                        ResolvedCollection::Molecule(_) => None,
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
 
-    // /// Determines the molecule that contains the atom, pseudoatom, or bond, if any.
-    // pub(crate) fn parent_molecule(&self, fundamental: impl Fundamental) -> Option<Molecule> {
-    //     for (mol, mol_data) in self.molecules.iter() {
-    //         if mol_data.members.contains(&fundamental.as_fundamental()) {
-    //             return Some(mol.into());
-    //         }
-    //     }
-    //     None
-    // }
+    /// Determines the molecule that contains the atom, pseudoatom, or bond, if any.
+    pub(crate) fn parent_molecule(&self, fundamental: impl Fundamental) -> Option<Molecule> {
+        match Fundamental::to_resolved(fundamental) {
+            ResolvedFundamental::Atom(_) | ResolvedFundamental::Pseudoatom(_) => self
+                .substituent_parents
+                .get(self.parent_substituent(fundamental)?.to_key())
+                .copied(),
+            ResolvedFundamental::Bond(bond) => {
+                // Two levels of Option nesting: first is the normal possibility that get
+                // might not find anything, the second is because a bond doesn't even have
+                // to have a parent if it is intermolecular
+                if let Some(Some(parent)) = self.bond_parents.get(bond.to_key()) {
+                    match parent.resolve() {
+                        ResolvedCollection::Substituent(substituent) => {
+                            self.substituent_parents.get(substituent.to_key()).copied()
+                        }
+                        ResolvedCollection::Molecule(molecule) => Some(molecule),
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 /// Methods to change collection membership.
@@ -1173,13 +1242,13 @@ mod tests {
         let (h1, ..) = m.add_atomic(Element::H);
         let (c1, ..) = m.add_atomic(Element::C);
         assert_eq!(m.number_of::<Atom>(), 2);
-        assert!(m.delete_atom(h1));
+        assert!(m.delete_atom(h1).unwrap());
         assert_eq!(m.number_of::<Atom>(), 1);
         // Make sure the correct one got deleted
         assert!(!m.contains(h1));
         assert!(m.contains(c1));
         // Trying to delete the same atom again shouldn't panic but should return false
-        assert!(!m.delete_atom(h1));
+        assert!(!m.delete_atom(h1).unwrap());
     }
 
     #[test]
