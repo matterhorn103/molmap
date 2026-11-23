@@ -99,6 +99,17 @@ pub trait Map: Sized {
     /// not just ones actually in the map, and including category types.
     fn contains<E: Entity>(&self, entity: E) -> bool;
 
+    /// Returns the number of entities of this kind present in the map.
+    ///
+    /// This method goes via `SlotMap::len()` and therefore takes _O_(1) time.
+    fn number_of<E>(&self) -> usize
+    where
+        E: Kind,
+        Self::Graph: Stores<E>,
+    {
+        self.as_graph().slotmap().len()
+    }
+
     /// Returns an iterator over all of a given kind of entity in the map.
     fn iter<E>(&'_ self) -> Iter<'_, E>
     where
@@ -206,11 +217,6 @@ mod private {
         /// Returns an iterator over all the keys of this kind of entity in the map.
         fn keys(&'_ self) -> slotmap::basic::Keys<'_, E::Key, E::Data> {
             self.slotmap().keys()
-        }
-
-        /// Returns the number of entities of this kind present in the map.
-        fn count(&self) -> usize {
-            self.slotmap().len()
         }
     }
 

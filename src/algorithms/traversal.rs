@@ -490,14 +490,13 @@ impl<'m, S: Strategy> Traversal<'m, S> {
         }
         let mut traversal = Self {
             graph,
-            node_queue: S::Queue::with_capacity(<AtomMap as Stores<Atom>>::count(graph) / 2), // Be generous but assume at least half of nodes/atoms are pendant
+            node_queue: S::Queue::with_capacity(graph.number_of::<Atom>() / 2), // Be generous but assume at least half of nodes/atoms are pendant
             max_depth,
             skip_edges: skip_edges.to_vec(),
             visited_nodes: HashSet::with_capacity(
-                <AtomMap as Stores<Atom>>::count(graph)
-                    + <AtomMap as Stores<Pseudoatom>>::count(graph),
+                graph.number_of::<Atom>() + graph.number_of::<Pseudoatom>(),
             ),
-            explored_edges: HashSet::with_capacity(<AtomMap as Stores<Bond>>::count(graph)),
+            explored_edges: HashSet::with_capacity(graph.number_of::<Bond>()),
         };
         // Visit root, populate its queue so that we're ready to go
         let root = root.as_atomlike();
