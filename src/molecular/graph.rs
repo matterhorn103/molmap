@@ -211,52 +211,128 @@ impl MolMap {
     }
 }
 
+/// The nature and ID of a new fragment created during a fragmentation event.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub enum NewFragment {
+    /// A part of a molecule has been split off into a new molecule.
+    DetachedMolecule(Molecule),
+    /// A part of a substituent has been split off into a new substituent, but while the
+    /// two substituents are no longer connected by intra-substituent bonds, they remain
+    /// part of the same wider molecule.
+    SplitSubstituent(Substituent),
+    /// A part of a substituent has been split off into a new substituent in a new
+    /// molecule.
+    DetachedSubstituent(Substituent, Molecule),
+}
+
+/// Specifies whether an operation on a map should proceed if to do so would cause
+/// a substituent or molecule to fragment.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub(crate) enum FragmentationPolicy {
+    /// An error should not be raised regardless of whether the operation would result
+    /// in fragmentation.
+    Allow,
+    /// An error should be raised if the operation would *not* result in fragmentation.
+    Expect,
+    /// An error should be raised if the operation would result in fragmentation.
+    Forbid,
+}
+
+/// The result of an attempted deletion, including the way in which fragmentation
+/// occurred (or didn't).
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub(crate) enum DeletionResult {
+    /// Nothing happened because the entity in question is not currently in the map.
+    NotInMap,
+    /// The deletion did not occur because it was forbidden by the
+    /// [`FragmentationPolicy`].
+    Forbidden,
+    /// The deletion was successful. No fragmentation occurred.
+    Successful,
+    /// The deletion was successful. Fragmentation occurred as a result, and the listed
+    /// fragments were created during the process.
+    Fragmented(Vec<NewFragment>),
+}
+
 /// Methods for entity removal.
 impl MolMap {
     /// Checks if removing the bond in question would cause a substituent or
-    /// molecule to fragment, breaking one of the invariants of a `MolMap`.
+    /// molecule to fragment.
     ///
     /// This is infallible – returns `false` if the bond is not in the map.
     pub(crate) fn bond_removal_would_fragment(&self, bond: Bond) -> bool {
         todo!()
     }
 
-    /// Removes an atom from the map, as well as any bonds to it.
+    /// Removes an atomlike from the map, as well as any bonds to it.
     ///
-    /// Returns whether the atom was present in the map.
-    ///
-    /// If the atom is not in the map, nothing changes.
-    ///
-    /// # Errors
-    ///
-    /// Fails if deleting the atom would result in fragmentation of a substituent or
-    /// molecule.
-    pub(crate) fn delete_atom(&mut self, atom: Atom) -> Result<bool, Error> {
-        if !self.contains(atom) {
-            return Ok(false);
+    /// If the atomlike is not in the map, or if deleting the atomlike would break the
+    /// specified fragmentation policy, nothing changes.
+    pub(crate) fn delete_atomlike(
+        &mut self,
+        atomlike: impl Atomlike,
+        policy: FragmentationPolicy,
+    ) -> DeletionResult {
+        if !self.contains(atomlike) {
+            return DeletionResult::NotInMap;
         }
         // Make sure we always remove bonds first
-        let bonds = self.data(atom).unwrap().bonds.clone();
-        // Abort if removing any would cause fragmentation of a substituent or molecule
+        let bonds = match atomlike.resolve_atomlike() {
+            ResolvedAtomlike::Atom(atom) => self.data(atom).unwrap().bonds.clone(),
+            ResolvedAtomlike::Pseudoatom(pseudoatom) => {
+                self.data(pseudoatom).unwrap().bonds.clone()
+            }
+        };
+        // Check in advance if removing any would cause fragmentation, as we don't want
+        // to have to stop after deleting some already
         if bonds.iter().any(|b| self.bond_removal_would_fragment(*b)) {
-            return Err(Error::Fragmentation(atom.into()));
+            match policy {
+                FragmentationPolicy::Allow | FragmentationPolicy::Expect => (),
+                FragmentationPolicy::Forbid => return DeletionResult::Forbidden,
+            }
+        } else {
+            // No fragmentation will result
+            // However, if the caller _expected_ a fragmentation, this is a problem!
+            match policy {
+                FragmentationPolicy::Allow | FragmentationPolicy::Forbid => (),
+                FragmentationPolicy::Expect => return DeletionResult::Forbidden,
+            }
         }
+        // Collect any fragments that result from deleting the bonds
+        // If none occur, that's fine, it will never allocate
+        let mut fragments: Vec<NewFragment> = Vec::new();
         for bond in bonds {
-            self.delete_bond(bond)
-                .expect("We already confirmed this will not be an issue");
+            match self.delete_bond(bond, policy) {
+                DeletionResult::NotInMap => {
+                    panic!("An atomlike should never list a bond that doesn't exist")
+                }
+                DeletionResult::Forbidden => {
+                    unreachable!("We already confirmed this will not occur")
+                }
+                DeletionResult::Successful => (),
+                DeletionResult::Fragmented(mut new_fragments) => {
+                    fragments.append(&mut new_fragments)
+                }
+            }
         }
         // Remove from its substituent
-        let sub = self
-            .atom_parents
-            .remove(atom.to_key())
-            .expect("An atom must be a member of a substituent for the duration of its existence");
+        let sub = match atomlike.resolve_atomlike() {
+            ResolvedAtomlike::Atom(atom) => self
+                .atom_parents
+                .remove(atom.to_key())
+                .expect("An atom must be a member of a substituent for the duration of its existence"),
+            ResolvedAtomlike::Pseudoatom(pseudoatom) => self
+                .pseudoatom_parents
+                .remove(pseudoatom.to_key())
+                .expect("A pseudoatom must be a member of a substituent for the duration of its existence"),
+        };
         let sub_data = self
             .data_mut(sub)
             .expect("A fundamental's parent should exist at least as long as it does");
         let pos = sub_data
             .atomlikes
             .iter()
-            .position(|&x| x == atom.as_atomlike())
+            .position(|&x| x == atomlike.as_atomlike())
             .expect("Parent-child relationship should always be correctly stored in both places");
         sub_data.atomlikes.remove(pos);
         if pos < sub_data.centres {
@@ -268,58 +344,32 @@ impl MolMap {
             self.delete_substituent(sub);
         }
         // Finally remove the atom itself
-        Ok(self.inner.delete_atom(atom))
-    }
-
-    /// Removes a pseudoatom from the map, as well as any bonds to it.
-    ///
-    /// Returns whether the pseudoatom was present in the map.
-    ///
-    /// If the pseudoatom is not in the map, nothing changes.
-    ///
-    /// # Errors
-    ///
-    /// Fails if deleting the pseudoatom would result in fragmentation of a substituent
-    /// or molecule.
-    #[expect(unused_variables)]
-    pub(crate) fn delete_pseudoatom(&mut self, pseudoatom: Pseudoatom) -> Result<bool, Error> {
-        // if !self.contains(pseudoatom) {
-        //     return false;
-        // }
-        // // Make sure we always remove bonds first
-        // let bonds = self.data(pseudoatom).unwrap().bonds.clone();
-        // for bond in bonds {
-        //     self.delete_bond(bond);
-        // }
-        // // Remove from any collections
-        // if let Some(sub) = self.parent_substituent(pseudoatom) {
-        //     self.remove_from_substituent(sub, pseudoatom);
-        // }
-        // if let Some(mol) = self.parent_molecule(pseudoatom) {
-        //     self.remove_from_molecule(mol, pseudoatom);
-        // }
-        // // Now we can safely remove the pseudoatom itself without leaving dangling bonds
-        // self.pseudoatoms.remove(pseudoatom.into()).is_some()
-        todo!()
+        match atomlike.resolve_atomlike() {
+            ResolvedAtomlike::Atom(atom) => self.inner.delete_atom(atom),
+            ResolvedAtomlike::Pseudoatom(pseudoatom) => self.inner.delete_pseudoatom(pseudoatom),
+        };
+        if fragments.is_empty() {
+            DeletionResult::Successful
+        } else {
+            DeletionResult::Fragmented(fragments)
+        }
     }
 
     /// Removes a bond from the map (but not its bonding partners).
     ///
-    /// Returns whether the bond was present in the map.
-    ///
-    /// If the bond is not in the map, nothing changes.
-    ///
-    /// # Errors
-    ///
-    /// Fails if deleting the bond would result in fragmentation of a substituent or
-    /// molecule.
+    /// If the bond is not in the map, or if deleting the bond would break the specified
+    /// fragmentation policy, nothing changes.
     ///
     /// # Panics
     ///
     /// Panics if either of the bond's bonding partners does not exist (which
     /// should never be the case – bonds are last in, first out).
     #[expect(unused_variables)]
-    pub(crate) fn delete_bond(&mut self, bond: Bond) -> Result<bool, Error> {
+    pub(crate) fn delete_bond(
+        &mut self,
+        bond: Bond,
+        policy: FragmentationPolicy,
+    ) -> DeletionResult {
         // if let Some(bond_data) = self.bonds.remove(bond.into()) {
         //     for bonding_partner in [bond_data.start, bond_data.end] {
         //         match bonding_partner.resolve() {
@@ -536,7 +586,7 @@ impl MolMap {
 
     /// Determines the substituent that contains the atom, pseudoatom, or bond, if any.
     pub(crate) fn parent_substituent(&self, fundamental: impl Fundamental) -> Option<Substituent> {
-        match Fundamental::to_resolved(fundamental) {
+        match fundamental.resolve_fundamental() {
             ResolvedFundamental::Atom(atom) => self.atom_parents.get(atom.to_key()).copied(),
             ResolvedFundamental::Pseudoatom(pseudoatom) => {
                 self.pseudoatom_parents.get(pseudoatom.to_key()).copied()
@@ -559,7 +609,7 @@ impl MolMap {
 
     /// Determines the molecule that contains the atom, pseudoatom, or bond, if any.
     pub(crate) fn parent_molecule(&self, fundamental: impl Fundamental) -> Option<Molecule> {
-        match Fundamental::to_resolved(fundamental) {
+        match fundamental.resolve_fundamental() {
             ResolvedFundamental::Atom(_) | ResolvedFundamental::Pseudoatom(_) => self
                 .substituent_parents
                 .get(self.parent_substituent(fundamental)?.to_key())
@@ -770,7 +820,7 @@ impl MolMap {
     //             }
     //         }
     //         SubstituentCentre::Multiple(atomlikes) => {
-    //             if let Some(atomlike) = match Fundamental::to_resolved(fundamental) {
+    //             if let Some(atomlike) = match fundamental.resolve_fundamental() {
     //                 ResolvedFundamental::Bond(_) => None,
     //                 ResolvedFundamental::Atom(atom) => Some(atom.into()),
     //                 ResolvedFundamental::Pseudoatom(pseudoatom) => Some(pseudoatom.into()),
@@ -1174,16 +1224,110 @@ impl_stores!(Molecule, molecules);
 /// Methods on mutable atom views specific to a [`MolMap`].
 impl<'m> ViewMut<'m, MolMap, Atom> {
     /// Removes the atom from the map, as well as any bonds to it.
-    pub fn delete(self) {
-        self.map.delete_atom(self.id);
+    ///
+    /// Deletion will not proceed if it would cause a substituent or molecule to
+    /// fragment into multiple disconnected parts. Should this actually be the expected
+    /// and desired result, use [`delete_with_fragmentation`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::Fragmentation`] if deleting the atom would result in
+    /// fragmentation of a substituent or molecule.
+    pub fn delete(self) -> Result<(), Error> {
+        match self
+            .map
+            .delete_atomlike(self.id, FragmentationPolicy::Forbid)
+        {
+            DeletionResult::NotInMap => {
+                unreachable!("A view guarantees the validity of the corresponding ID")
+            }
+            DeletionResult::Forbidden => Err(Error::Fragmentation(self.id.into())),
+            DeletionResult::Successful => Ok(()),
+            DeletionResult::Fragmented(_) => {
+                unreachable!("Deletion caused fragmentation despite FragmentationPolicy::Forbid")
+            }
+        }
+    }
+
+    /// Removes the atom from the map, as well as any bonds to it, resulting in the
+    /// creation of at least one new substituent or molecule.
+    ///
+    /// This is the counterpart of [`delete`], which guards against fragmentation
+    /// occurring.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::Fragmentation`] if deleting the atom would _not_ result in
+    /// fragmentation of a substituent or molecule.
+    pub fn delete_with_fragmentation(self) -> Result<Vec<NewFragment>, Error> {
+        match self
+            .map
+            .delete_atomlike(self.id, FragmentationPolicy::Expect)
+        {
+            DeletionResult::NotInMap => {
+                unreachable!("A view guarantees the validity of the corresponding ID")
+            }
+            DeletionResult::Forbidden => Err(Error::Fragmentation(self.id.into())),
+            DeletionResult::Successful => {
+                unreachable!("Deletion caused no fragmentation despite FragmentationPolicy::Expect")
+            }
+            DeletionResult::Fragmented(new_fragments) => Ok(new_fragments),
+        }
     }
 }
 
 /// Methods on mutable pseudoatom views specific to a [`MolMap`].
 impl<'m> ViewMut<'m, MolMap, Pseudoatom> {
     /// Removes the pseudoatom from the map, as well as any bonds to it.
-    pub fn delete(self) {
-        self.map.delete_pseudoatom(self.id);
+    ///
+    /// Deletion will not proceed if it would cause a substituent or molecule to
+    /// fragment into multiple disconnected parts. Should this actually be the expected
+    /// and desired result, use [`delete_with_fragmentation`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::Fragmentation`] if deleting the pseudoatom would result in
+    /// fragmentation of a substituent or molecule.
+    pub fn delete(self) -> Result<(), Error> {
+        match self
+            .map
+            .delete_atomlike(self.id, FragmentationPolicy::Forbid)
+        {
+            DeletionResult::NotInMap => {
+                unreachable!("A view guarantees the validity of the corresponding ID")
+            }
+            DeletionResult::Forbidden => Err(Error::Fragmentation(self.id.into())),
+            DeletionResult::Successful => Ok(()),
+            DeletionResult::Fragmented(_) => {
+                unreachable!("Deletion caused fragmentation despite FragmentationPolicy::Forbid")
+            }
+        }
+    }
+
+    /// Removes the pseudoatom from the map, as well as any bonds to it, resulting in
+    /// the creation of at least one new substituent or molecule.
+    ///
+    /// This is the counterpart of [`delete`], which guards against fragmentation
+    /// occurring.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::Fragmentation`] if deleting the pseudoatom would _not_
+    /// result in fragmentation of a substituent or molecule.
+    pub fn delete_with_fragmentation(self) -> Result<Vec<NewFragment>, Error> {
+        match self
+            .map
+            .delete_atomlike(self.id, FragmentationPolicy::Expect)
+        {
+            DeletionResult::NotInMap => {
+                unreachable!("A view guarantees the validity of the corresponding ID")
+            }
+            DeletionResult::Forbidden => Err(Error::Fragmentation(self.id.into())),
+            DeletionResult::Successful => {
+                unreachable!("Deletion caused no fragmentation despite FragmentationPolicy::Expect")
+            }
+            DeletionResult::Fragmented(new_fragments) => Ok(new_fragments),
+        }
     }
 }
 

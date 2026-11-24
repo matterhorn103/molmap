@@ -47,10 +47,10 @@ pub enum Error {
     /// Returned when parsing failed due to poorly formed string input.
     #[error("String could not be parsed")]
     Parse,
-    /// Returned when removal of an entity from a map was prevented, as it would
-    /// otherwise have caused a collection to fragment in a way that would break an
-    /// invariant.
-    #[error("Deleting this entity would cause an illegal fragmentation")]
+    /// Returned when removal of an entity from a map was prevented, as it would either
+    /// have caused a collection to fragment, or was explicitly expected to but would
+    /// not have.
+    #[error("Deleting this entity would cause a fragmentation, or would not cause an expected one")]
     Fragmentation(AnyEntity),
 }
 
