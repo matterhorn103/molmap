@@ -167,7 +167,7 @@ pub trait Entity: Copy + Clone {
 }
 
 /// An entity that may be of any kind.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub struct AnyEntity(Id);
 
 impl AnyEntity {
@@ -232,7 +232,7 @@ impl FromStr for AnyEntity {
 /// An entity of any kind, but tagged to show which specific kind.
 ///
 /// Matching on this enum is exhaustive for all the possible kinds of entity.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 #[repr(u8)]
 //#[non_exhaustive]
 pub enum ResolvedEntity {
@@ -297,7 +297,7 @@ macro_rules! new_kind {
     ) => {
         paste::paste! {
             $(#[$doc])*
-            #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+            #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
             #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
             pub struct $kind(pub(crate) Id);
 
@@ -550,7 +550,7 @@ macro_rules! new_category {
             #[doc = concat!("An entity that may be of any kind that implements the [`", stringify!([<$category>]), "`] trait.")]
             #[doc = ""]
             #[doc = "The kind of the entity remains encoded in the ID itself and can be recovered dynamically at runtime using [`Entity::kind`] or [`resolve`]."]
-            #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+            #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
             #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
             pub struct [<Any $category>](pub(crate) Id);
 
@@ -627,7 +627,7 @@ macro_rules! new_category {
             #[doc = concat!("An entity of any kind that implements the [`", stringify!([<$category>]), "`] trait, but tagged to show which specific kind.")]
             #[doc = ""]
             #[doc = "Matching on this enum is exhaustive for all the possible kinds of entity that it could be."]
-            #[derive(Copy, Clone, Debug)]
+            #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
             pub enum [<Resolved $category>] {
                 $($kind($kind),)+
             }
