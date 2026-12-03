@@ -116,7 +116,6 @@ where
     }
 
     pub fn partners(&self) -> [AnyBondable; 2] {
-        let data = self.data();
-        [data.start, data.end]
+        self.data().partners()
     }
 }

@@ -74,6 +74,10 @@ impl BondData {
             end,
         }
     }
+
+    pub(crate) fn partners(&self) -> [AnyBondable; 2] {
+        [self.start, self.end]
+    }
 }
 
 impl Stored for Bond {

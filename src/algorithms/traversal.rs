@@ -32,6 +32,7 @@
 #![expect(unused)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Debug;
 
 use crate::{
     atomic::{AtomMap, Atomic},
@@ -39,175 +40,6 @@ use crate::{
     error::Error,
     traits::{Map, Stores},
 };
-
-/// The result of a step in a traversal.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub(crate) enum Step {
-    /// A previously unexplored edge to a previously unvisited child node has been
-    /// explored and the child node visited.
-    ///
-    /// The visited child node is not a pendant node, and nor has a cycle been closed.
-    ///
-    /// The newly visited child node may now be the current node i.e. the traversal
-    /// may have forward-tracked at the same time. This is indicated by `moved`.
-    /// If `moved` is `true` then the traversal is now at a depth of `child_depth`, and
-    /// the next step will explore an edge leading out of the child node.
-    ///
-    /// The parent node may or may not now be fully explored, depending on whether the
-    /// explored edge was the final remaining unexplored edge leaving that node; it is
-    /// indicated by `parent_fully_explored`.
-    VisitChild {
-        parent: AnyAtomlike,
-        edge: Bond,
-        child: AnyAtomlike,
-        child_depth: usize,
-        parent_fully_explored: bool,
-        moved: bool,
-    },
-    /// A previously unexplored edge to a pendant node has been explored and the pendant
-    /// node visited, but the parent node has remained the current node.
-    ///
-    /// Pendant nodes are nodes with degree one, meaning that there is only one edge
-    /// leading in to or out of it: the one between it and the parent node. The pendant
-    /// node is thus now fully explored, and will never become the current node.
-    ///
-    /// A pendant node is most often a hydrogen atom, but may also be e.g. a halogen,
-    /// =O, ≡N etc.
-    ///
-    /// The parent node may or may not now be fully explored, depending on whether the
-    /// explored edge was the final remaining unexplored edge leaving that node; it is
-    /// indicated by `parent_fully_explored`.
-    VisitPendant {
-        parent: AnyAtomlike,
-        edge: Bond,
-        pendant: AnyAtomlike,
-        pendant_depth: usize,
-        parent_fully_explored: bool,
-    },
-    /// A previously unexplored edge leading to a **previously visited** node has been
-    /// explored, resulting in the closure of a cycle.
-    ///
-    /// The confluence node (the previously visited node and the destination of the
-    /// edge) has not been revisited as part of this. The current node remains the same.
-    ///
-    /// The depth of the confluence within the graph is calculated in two different ways
-    /// and both values are returned: `confluence_original_depth` is the number of edges
-    /// that were followed between the root and the confluence originally, while
-    /// `confluence_current_depth` is the number of edges that have been followed from
-    /// the root to get to this cycle-closing step.
-    ///
-    /// In a depth-first search, the cycle closing step will always be a loop round to a
-    /// node either in the current branch or a distance of 1 from it, so
-    /// `confluence_original_depth` will always be lower.
-    /// In a breadth-first search, the depth of the confluence is fixed and independent
-    /// of the path taken, so both depth values should always be the same.
-    ///
-    /// Prior to this step, the confluence node will have definitely been on the stack,
-    /// as it was only partially explored. That node may or may not now be fully
-    /// explored, depending on whether the explored edge was its final remaining
-    /// unexplored edge. The explored edge will now have been removed from the queue of
-    /// the confluence node on the stack. If the confluence node's queue is now empty,
-    /// it will not be visited or explored again, and `confluence_fully_explored` will be
-    /// `true` to indicate as such.
-    ///
-    /// Similarly, the node from which the cycle-closing edge came may or may not now be
-    /// fully explored; this is indicated by `current_fully_explored`.
-    CloseCycle {
-        current: AnyAtomlike,
-        edge: Bond,
-        confluence: AnyAtomlike,
-        /// The depth of the confluence along the original path to it from the root.
-        confluence_original_depth: usize,
-        /// The depth of the confluence along this now-concluded path to it from the root.
-        confluence_current_depth: usize,
-        current_fully_explored: bool,
-        confluence_fully_explored: bool,
-    },
-    /// An edge has been explored that led to a child node at a depth that exceeds the
-    /// specified maximum depth, so the destination node has been skipped and not visited.
-    ///
-    /// The current node remains the same (the parent node).
-    ///
-    /// The parent node may or may not now be fully explored, depending on whether the
-    /// explored edge was the final remaining unexplored edge leaving that node; it is
-    /// indicated by `parent_fully_explored`.
-    SkipTooDeep {
-        parent: AnyAtomlike,
-        edge: Bond,
-        child: AnyAtomlike,
-        child_depth: usize,
-        parent_fully_explored: bool,
-    },
-    /// The traversal has moved to a node that was already visited but is only partially
-    /// explored, where the entered node has a higher depth than the one left.
-    ///
-    /// The entered node is not necessarily a child of the left one.
-    ///
-    /// This means that:
-    /// 1. the left node was **fully explored**
-    /// 2. the left node will **not be visited again**
-    /// 3. both the left and the entered nodes are **not pendant nodes**,
-    ///    as these are explored without ever becoming the current node
-    ///
-    /// The entered node is now the current node, and subsequent steps will explore the
-    /// edges leaving the entered node. The entered node is partially explored, in that
-    /// the incoming edge will already have been explored, but at least one unexplored
-    /// outbound edge remains.
-    ///
-    /// No nodes or edges have been explored in this step.
-    ForwardTrack {
-        left: AnyAtomlike,
-        entered: AnyAtomlike,
-        new_depth: usize,
-    },
-    /// The traversal has moved to a node that was already visited but is only partially
-    /// explored, while remaining at the same depth.
-    ///
-    /// The entered node does not necessarily have the same parent as the left one.
-    ///
-    /// This means that:
-    /// 1. the left node was **fully explored**
-    /// 2. the left node will **not be visited again**
-    /// 3. both the left and the entered nodes are **not pendant nodes**,
-    ///    as these are explored without ever becoming the current node
-    ///
-    /// No nodes or edges have been explored in this step.
-    SideTrack {
-        left: AnyAtomlike,
-        entered: AnyAtomlike,
-        current_depth: usize,
-    },
-    /// The traversal has moved to a node that was already visited but is only partially
-    /// explored, where the entered node has a lower depth than the one left.
-    ///
-    /// The entered node is not necessarily a direct ancestor of the left one.
-    ///
-    /// This means that:
-    /// 1. the left node was **fully explored**
-    /// 2. the left node will **not be visited again**
-    /// 3. both the left and the entered nodes are **not pendant nodes**,
-    ///    as these are explored without ever becoming the current node
-    ///
-    /// No nodes or edges have been explored in this step.
-    BackTrack {
-        left: AnyAtomlike,
-        entered: AnyAtomlike,
-        new_depth: usize,
-    },
-    // This NewRoot variant may be useful in future if we have traversals/iterators that
-    // are allowed to jump to other networks after exhausting the initial one
-    ///// A new, previously undiscovered node, unconnected to any previously discovered
-    ///// node, has been selected, visited, and set as the new current node.
-    /////
-    ///// The entered node has not been explored at all, and subsequent steps will explore
-    ///// the entered node; the exception to this is if the entered node is an isolated
-    ///// node (it has degree zero and no edges leading in or out of it), in which case
-    ///// the entered node is automatically immediately fully explored.
-    //NewRoot {
-    //    left: AnyAtomlike,
-    //    entered: AnyAtomlike,
-    //},
-}
 
 #[derive(Clone, Debug)]
 struct EdgeQueueItem {
@@ -228,7 +60,7 @@ struct NodeQueueItem {
     edge_queue: VecDeque<EdgeQueueItem>,
 }
 
-trait Strategy: Copy {
+trait Strategy: Copy + Debug {
     type Queue: TraversalQueue;
 
     /// Whether a visited child node becomes the new current node.
@@ -280,6 +112,7 @@ trait TraversalQueue {
 ///
 /// The next node to be explored is taken from the back, and visited nodes are
 /// added by pushing them onto the back (so that they are the next up).
+#[derive(Clone, Debug)]
 struct DepthFirstStack(Vec<NodeQueueItem>);
 
 impl TraversalQueue for DepthFirstStack {
@@ -324,6 +157,7 @@ impl TraversalQueue for DepthFirstStack {
 ///
 /// The next node to be explored is taken from the front, and visited nodes are
 /// queued by pushing them onto the back.
+#[derive(Clone, Debug)]
 struct BreadthFirstQueue(VecDeque<NodeQueueItem>);
 
 impl TraversalQueue for BreadthFirstQueue {
@@ -414,6 +248,46 @@ impl Strategy for BreadthFirst {
     }
 }
 
+/// Options to customize the behaviour of a traversal.
+///
+/// By default, all edges are allowed, and the maximum depth and number of nodes are
+/// each `usize::MAX`. As the numbers of nodes and edges in a map are limited to
+/// 2<sup>24</sup>, a traversal initialized with the default options is therefore on
+/// most systems guaranteed to continue until the entire connected network has been
+/// explored.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub(crate) struct TraversalOptions {
+    /// The edges that the traversal may explore; other edges are ignored.
+    /// If empty, all edges may be explored.
+    /// Overridden by `deny_edges`.
+    pub(crate) allow_edges: Vec<Bond>,
+    /// Edges that should be ignored and not explored. Takes precedence over `allow_edges`.
+    pub(crate) deny_edges: Vec<Bond>,
+    /// The maximum distance from the root that the traversal should reach before
+    /// halting.
+    pub(crate) max_depth: usize,
+    /// The maximum number of nodes that the traversal should visit before halting.
+    pub(crate) max_nodes: usize,
+}
+
+impl TraversalOptions {
+    fn check_allowed(&self, edge: Bond) -> bool {
+        !self.deny_edges.contains(&edge)
+            && (self.allow_edges.is_empty() || self.allow_edges.contains(&edge))
+    }
+}
+
+impl Default for TraversalOptions {
+    fn default() -> Self {
+        Self {
+            allow_edges: Default::default(),
+            deny_edges: Default::default(),
+            max_depth: usize::MAX,
+            max_nodes: usize::MAX,
+        }
+    }
+}
+
 /// A traversal of the molecular graph in the form of an iterator over
 /// traversal steps.
 ///
@@ -432,7 +306,7 @@ impl Strategy for BreadthFirst {
 /// Using the default [`DepthFirst`] and [`BreadthFirst`] strategies, bonds to
 /// pendant (terminal) hydrogen atoms are explored first, followed by carbon
 /// atoms, then other atoms by ascending atomic number, then pseudoatoms.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[allow(private_bounds)]
 pub(crate) struct Traversal<'m, S: Strategy> {
     graph: &'m AtomMap,
@@ -441,9 +315,8 @@ pub(crate) struct Traversal<'m, S: Strategy> {
     /// The next node to be explored is taken from the back, and nodes are added by
     /// pushing them onto the back.
     node_queue: S::Queue,
-    max_depth: usize,
-    /// Edges that should be ignored and not explored.
-    skip_edges: Vec<Bond>,
+    /// Options to customize the behaviour of the traversal.
+    options: TraversalOptions,
     /// All visited nodes, whether partially or fully explored.
     visited_nodes: HashSet<AnyAtomlike>,
     explored_edges: HashSet<Bond>,
@@ -458,28 +331,25 @@ impl<'m, S: Strategy> Traversal<'m, S> {
     ///
     /// # Errors
     ///
-    /// Fails if the graph does not contain any atoms or pseudoatoms at all, or if
-    /// the root is not a member of the graph.
+    /// Fails with [`Error::InvalidId`] if the root is not a member of the map.
     pub(crate) fn new<M>(map: &'m M, root: impl Atomlike, _strategy: S) -> Result<Self, Error>
     where
         M: Map + Atomic,
     {
-        Self::with_max_depth(map, root, _strategy, usize::MAX, &[])
+        Self::with_options(map, root, _strategy, TraversalOptions::default())
     }
 
     /// Initializes a traversal of the graph from the indicated atom or pseudoatom
-    /// that stops when the specified depth is exceeded.
+    /// that proceeds according to the provided [`TraversalOptions`].
     ///
     /// # Errors
     ///
-    /// Fails if the graph does not contain any atoms or pseudoatoms at all, or if
-    /// the root is not a member of the graph.
-    pub(crate) fn with_max_depth<M>(
+    /// Fails with [`Error::InvalidId`] if the root is not a member of the map.
+    pub(crate) fn with_options<M>(
         map: &'m M,
         root: impl Atomlike,
         _strategy: S,
-        max_depth: usize,
-        skip_edges: &[Bond],
+        options: TraversalOptions,
     ) -> Result<Self, Error>
     where
         M: Map + Atomic,
@@ -491,8 +361,7 @@ impl<'m, S: Strategy> Traversal<'m, S> {
         let mut traversal = Self {
             graph,
             node_queue: S::Queue::with_capacity(graph.number_of::<Atom>() / 2), // Be generous but assume at least half of nodes/atoms are pendant
-            max_depth,
-            skip_edges: skip_edges.to_vec(),
+            options,
             visited_nodes: HashSet::with_capacity(
                 graph.number_of::<Atom>() + graph.number_of::<Pseudoatom>(),
             ),
@@ -503,28 +372,6 @@ impl<'m, S: Strategy> Traversal<'m, S> {
         traversal.visited_nodes.insert(root);
         traversal.queue_node(root, 0);
         Ok(traversal)
-    }
-
-    /// Initializes a traversal of the graph from the indicated atom or pseudoatom
-    /// that ignores the specified edges and doesn't explore them.
-    ///
-    /// The traversal has an implicit maximum depth of `usize::MAX` and is therefore
-    /// almost guaranteed to continue until the entire graph has been explored.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the graph does not contain any atoms or pseudoatoms at all, or if
-    /// the root is not a member of the graph.
-    pub(crate) fn skipping_edges<M>(
-        map: &'m M,
-        root: impl Atomlike,
-        _strategy: S,
-        skip_edges: &[Bond],
-    ) -> Result<Self, Error>
-    where
-        M: Map + Atomic,
-    {
-        Self::with_max_depth(map, root, _strategy, usize::MAX, skip_edges)
     }
 
     /// Returns the node at the front of the queue.
@@ -542,6 +389,17 @@ impl<'m, S: Strategy> Traversal<'m, S> {
         self.node_queue.len()
     }
 
+    /// Returns the nodes visited and edges explored by the traversal to this point,
+    /// and consumes the iterator.
+    pub(crate) fn history(self) -> (HashSet<AnyAtomlike>, HashSet<Bond>) {
+        (self.visited_nodes, self.explored_edges)
+    }
+
+    /// Exhausts the traversal by iterating until there is nothing left to explore.
+    pub(crate) fn exhaust(&mut self) {
+        self.by_ref().for_each(drop);
+    }
+
     /// Creates an edge queue for a node, populates it by discovering outgoing edges,
     /// then adds the node to the node queue.
     fn queue_node(&mut self, node: AnyAtomlike, depth: usize) {
@@ -552,7 +410,7 @@ impl<'m, S: Strategy> Traversal<'m, S> {
         };
         for &bond in outward_bonds {
             // Skip bond if we have been specifically ordered to
-            if self.skip_edges.contains(&bond) {
+            if !self.options.check_allowed(bond) {
                 continue;
             }
             // Skip bond if it has already been explored (i.e. we came in to the
@@ -712,8 +570,8 @@ impl<'m, S: Strategy> Traversal<'m, S> {
         }
     }
 
-    /// Explores the next edge in the queue in the knowledge that the depth of the
-    /// destination node exceeds the maximum depth configured for the search.
+    /// Explores the next edge in the queue in the knowledge that visiting the
+    /// destination node would overstep the limits placed on the search.
     ///
     /// The destination node is not visited or explored at all, but the edge is
     /// considered explored. The current node (the parent node) is kept the same.
@@ -732,12 +590,26 @@ impl<'m, S: Strategy> Traversal<'m, S> {
         self.explored_edges.insert(edge);
         // Child node doesn't get visited and never will be, and it never gets put
         // into the node queue even if it isn't a pendant node
-        Step::SkipTooDeep {
-            parent,
-            edge,
-            child,
-            child_depth,
-            parent_fully_explored,
+        if self.visited_nodes.len() == self.options.max_nodes {
+            // Exceeding max_nodes is treated as having been hit first, even if
+            // both limits are reached simultaneously, because it is more useful
+            // for the receiver to know that max_nodes has been reached, as it
+            // guarantees that no further nodes will be visited
+            Step::SkipTooMany {
+                parent,
+                edge,
+                child,
+                child_depth,
+                parent_fully_explored,
+            }
+        } else {
+            Step::SkipTooDeep {
+                parent,
+                edge,
+                child,
+                child_depth,
+                parent_fully_explored,
+            }
         }
     }
 
@@ -789,6 +661,198 @@ impl<'m, S: Strategy> Traversal<'m, S> {
     }
 }
 
+/// The result of a step in a traversal.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum Step {
+    /// A previously unexplored edge to a previously unvisited child node has been
+    /// explored and the child node visited.
+    ///
+    /// The visited child node is not a pendant node, and nor has a cycle been closed.
+    ///
+    /// The newly visited child node may now be the current node i.e. the traversal
+    /// may have forward-tracked at the same time. This is indicated by `moved`.
+    /// If `moved` is `true` then the traversal is now at a depth of `child_depth`, and
+    /// the next step will explore an edge leading out of the child node.
+    ///
+    /// The parent node may or may not now be fully explored, depending on whether the
+    /// explored edge was the final remaining unexplored edge leaving that node; it is
+    /// indicated by `parent_fully_explored`.
+    VisitChild {
+        parent: AnyAtomlike,
+        edge: Bond,
+        child: AnyAtomlike,
+        child_depth: usize,
+        parent_fully_explored: bool,
+        moved: bool,
+    },
+    /// A previously unexplored edge to a pendant node has been explored and the pendant
+    /// node visited, but the parent node has remained the current node.
+    ///
+    /// Pendant nodes are nodes with degree one, meaning that there is only one edge
+    /// leading in to or out of it: the one between it and the parent node. The pendant
+    /// node is thus now fully explored, and will never become the current node.
+    ///
+    /// A pendant node is most often a hydrogen atom, but may also be e.g. a halogen,
+    /// =O, ≡N etc.
+    ///
+    /// The parent node may or may not now be fully explored, depending on whether the
+    /// explored edge was the final remaining unexplored edge leaving that node; it is
+    /// indicated by `parent_fully_explored`.
+    VisitPendant {
+        parent: AnyAtomlike,
+        edge: Bond,
+        pendant: AnyAtomlike,
+        pendant_depth: usize,
+        parent_fully_explored: bool,
+    },
+    /// A previously unexplored edge leading to a **previously visited** node has been
+    /// explored, resulting in the closure of a cycle.
+    ///
+    /// The confluence node (the previously visited node and the destination of the
+    /// edge) has not been revisited as part of this. The current node remains the same.
+    ///
+    /// The depth of the confluence within the graph is calculated in two different ways
+    /// and both values are returned: `confluence_original_depth` is the number of edges
+    /// that were followed between the root and the confluence originally, while
+    /// `confluence_current_depth` is the number of edges that have been followed from
+    /// the root to get to this cycle-closing step.
+    ///
+    /// In a depth-first search, the cycle closing step will always be a loop round to a
+    /// node either in the current branch or a distance of 1 from it, so
+    /// `confluence_original_depth` will always be lower.
+    /// In a breadth-first search, the depth of the confluence is fixed and independent
+    /// of the path taken, so both depth values should always be the same.
+    ///
+    /// Prior to this step, the confluence node will have definitely been on the stack,
+    /// as it was only partially explored. That node may or may not now be fully
+    /// explored, depending on whether the explored edge was its final remaining
+    /// unexplored edge. The explored edge will now have been removed from the queue of
+    /// the confluence node on the stack. If the confluence node's queue is now empty,
+    /// it will not be visited or explored again, and `confluence_fully_explored` will be
+    /// `true` to indicate as such.
+    ///
+    /// Similarly, the node from which the cycle-closing edge came may or may not now be
+    /// fully explored; this is indicated by `current_fully_explored`.
+    CloseCycle {
+        current: AnyAtomlike,
+        edge: Bond,
+        confluence: AnyAtomlike,
+        /// The depth of the confluence along the original path to it from the root.
+        confluence_original_depth: usize,
+        /// The depth of the confluence along this now-concluded path to it from the root.
+        confluence_current_depth: usize,
+        current_fully_explored: bool,
+        confluence_fully_explored: bool,
+    },
+    /// An edge has been explored that led to a child node, but the child node has been
+    /// skipped and not visited because it is at a depth that exceeds the stipulated
+    /// maximum depth.
+    ///
+    /// If the visit would exceed both `max_depth` and `max_nodes`, [`SkipTooMany`] is
+    /// the variant returned, not this one.
+    ///
+    /// The current node remains the same (the parent node).
+    ///
+    /// The parent node may or may not now be fully explored, depending on whether the
+    /// explored edge was the final remaining unexplored edge leaving that node; it is
+    /// indicated by `parent_fully_explored`.
+    SkipTooDeep {
+        parent: AnyAtomlike,
+        edge: Bond,
+        child: AnyAtomlike,
+        child_depth: usize,
+        parent_fully_explored: bool,
+    },
+    /// An edge has been explored that led to a child node, but the child node has been
+    /// skipped and not visited because the stipulated maximum number of nodes have
+    /// already been visited.
+    ///
+    /// If the visit would exceed both `max_depth` and `max_nodes`, this is the variant
+    /// returned.
+    ///
+    /// The current node remains the same (the parent node).
+    ///
+    /// The parent node may or may not now be fully explored, depending on whether the
+    /// explored edge was the final remaining unexplored edge leaving that node; it is
+    /// indicated by `parent_fully_explored`.
+    SkipTooMany {
+        parent: AnyAtomlike,
+        edge: Bond,
+        child: AnyAtomlike,
+        child_depth: usize,
+        parent_fully_explored: bool,
+    },
+    /// The traversal has moved to a node that was already visited but is only partially
+    /// explored, where the entered node has a higher depth than the one left.
+    ///
+    /// The entered node is not necessarily a child of the left one.
+    ///
+    /// This means that:
+    /// 1. the left node was **fully explored**
+    /// 2. the left node will **not be visited again**
+    /// 3. both the left and the entered nodes are **not pendant nodes**,
+    ///    as these are explored without ever becoming the current node
+    ///
+    /// The entered node is now the current node, and subsequent steps will explore the
+    /// edges leaving the entered node. The entered node is partially explored, in that
+    /// the incoming edge will already have been explored, but at least one unexplored
+    /// outbound edge remains.
+    ///
+    /// No nodes or edges have been explored in this step.
+    ForwardTrack {
+        left: AnyAtomlike,
+        entered: AnyAtomlike,
+        new_depth: usize,
+    },
+    /// The traversal has moved to a node that was already visited but is only partially
+    /// explored, while remaining at the same depth.
+    ///
+    /// The entered node does not necessarily have the same parent as the left one.
+    ///
+    /// This means that:
+    /// 1. the left node was **fully explored**
+    /// 2. the left node will **not be visited again**
+    /// 3. both the left and the entered nodes are **not pendant nodes**,
+    ///    as these are explored without ever becoming the current node
+    ///
+    /// No nodes or edges have been explored in this step.
+    SideTrack {
+        left: AnyAtomlike,
+        entered: AnyAtomlike,
+        current_depth: usize,
+    },
+    /// The traversal has moved to a node that was already visited but is only partially
+    /// explored, where the entered node has a lower depth than the one left.
+    ///
+    /// The entered node is not necessarily a direct ancestor of the left one.
+    ///
+    /// This means that:
+    /// 1. the left node was **fully explored**
+    /// 2. the left node will **not be visited again**
+    /// 3. both the left and the entered nodes are **not pendant nodes**,
+    ///    as these are explored without ever becoming the current node
+    ///
+    /// No nodes or edges have been explored in this step.
+    BackTrack {
+        left: AnyAtomlike,
+        entered: AnyAtomlike,
+        new_depth: usize,
+    },
+    // This NewRoot variant may be useful in future if we have traversals/iterators that
+    // are allowed to jump to other networks after exhausting the initial one
+    ///// A new, previously undiscovered node, unconnected to any previously discovered
+    ///// node, has been selected, visited, and set as the new current node.
+    /////
+    ///// The entered node has not been explored at all, and subsequent steps will explore
+    ///// the entered node; the exception to this is if the entered node is an isolated
+    ///// node (it has degree zero and no edges leading in or out of it), in which case
+    ///// the entered node is automatically immediately fully explored.
+    //NewRoot {
+    //    left: AnyAtomlike,
+    //    entered: AnyAtomlike,
+    //},
+}
+
 impl<'m, S: Strategy> Iterator for Traversal<'m, S> {
     type Item = Step;
 
@@ -797,7 +861,8 @@ impl<'m, S: Strategy> Iterator for Traversal<'m, S> {
         // - Child        - next edge to explore leads to unvisited node with degree > 1
         // - Pendant      - next edge to explore leads to unvisited node with degree == 1
         // - CycleClosure - next edge to explore leads to already visited node, a cycle is closed
-        // - SkipTooDeep  - next edge to explore leads to an unvisited node that is deeper than max_depth
+        // - Skip*        - next edge to explore leads to an unvisited node that shouldn't be
+        //                  visited based on max_depth or max_nodes
         // - *Track       - no remaining unexplored edges from node, but stack isn't empty
         //
         // If the stack is empty, or a backtrack fails to find any nodes with edges left to
@@ -825,10 +890,12 @@ impl<'m, S: Strategy> Iterator for Traversal<'m, S> {
                     // The destination node is a child (pendants are also children),
                     // which means the depth will be higher -- check that it doesn't
                     // exceed the max depth, because if so, we shouldn't visit it
+                    // Likewise if we have visited the max number of nodes allowed
                     if self
                         .current_depth()
                         .expect("We know that the queue isn't empty")
-                        == self.max_depth
+                        == self.options.max_depth
+                        || self.visited_nodes.len() == self.options.max_nodes
                     {
                         self.skip_child()
                     } else {
@@ -862,6 +929,16 @@ pub(crate) enum BidirectionalStep {
         common: AnyAtomlike,
         distance: usize,
     },
+    SkipTooDeep {
+        parent: AnyAtomlike,
+        child: AnyAtomlike,
+        child_depth: usize,
+    },
+    SkipTooMany {
+        parent: AnyAtomlike,
+        child: AnyAtomlike,
+        child_depth: usize,
+    },
 }
 
 /// A traversal of the molecular graph from two root nodes simultaneously, usually
@@ -881,6 +958,7 @@ pub(crate) enum BidirectionalStep {
 ///
 /// See [`Traversal`] for more details on how each individual traversal works.
 #[allow(private_bounds)]
+#[derive(Clone, Debug)]
 pub(crate) struct BidirectionalSearch<'m> {
     initial: AnyAtomlike,
     goal: AnyAtomlike,
@@ -900,10 +978,9 @@ impl<'m> BidirectionalSearch<'m> {
     ///
     /// # Errors
     ///
-    /// Fails if `initial == goal`.
+    /// Fails with [`Error::Disallowed`] if `initial == goal`.
     ///
-    /// Fails if the graph does not contain any atoms or pseudoatoms at all, or if
-    /// either root is not a member of the graph.
+    /// Fails with [`Error::InvalidId`] if either root is not a member of the map.
     pub(crate) fn new<M>(
         map: &'m M,
         initial: impl Atomlike,
@@ -912,26 +989,23 @@ impl<'m> BidirectionalSearch<'m> {
     where
         M: Map + Atomic,
     {
-        Self::skipping_edges(map, initial, goal, &[])
+        Self::with_options(map, initial, goal, TraversalOptions::default())
     }
 
-    /// Initializes a bidirectional search between the indicated atoms or pseudoatoms
-    /// that ignores the specified edges and doesn't explore them.
-    ///
-    /// The traversals have an implicit maximum depth of `usize::MAX` and are therefore
-    /// almost guaranteed to find a connecting path, if there is one.
+    /// Initializes a bidirectional search between the indicated atoms or pseudoatoms,
+    /// with the search in both directions proceeding according to the provided
+    /// [`TraversalOptions`].
     ///
     /// # Errors
     ///
-    /// Fails if `initial == goal`.
+    /// Fails with [`Error::Disallowed`] if `initial == goal`.
     ///
-    /// Fails if the graph does not contain any atoms or pseudoatoms at all, or if
-    /// either root is not a member of the graph.
-    pub(crate) fn skipping_edges<M>(
+    /// Fails with [`Error::InvalidId`] if either root is not a member of the map.
+    pub(crate) fn with_options<M>(
         map: &'m M,
         initial: impl Atomlike,
         goal: impl Atomlike,
-        skip_edges: &[Bond],
+        options: TraversalOptions,
     ) -> Result<Self, Error>
     where
         M: Map + Atomic,
@@ -946,8 +1020,8 @@ impl<'m> BidirectionalSearch<'m> {
             let mut search = Self {
                 initial,
                 goal,
-                fwds: Traversal::skipping_edges(map, initial, BreadthFirst, skip_edges)?,
-                bwds: Traversal::skipping_edges(map, goal, BreadthFirst, skip_edges)?,
+                fwds: Traversal::with_options(map, initial, BreadthFirst, options.clone())?,
+                bwds: Traversal::with_options(map, goal, BreadthFirst, options)?,
                 visited_fwds: HashMap::new(),
                 visited_bwds: HashMap::new(),
             };
@@ -1055,7 +1129,30 @@ impl<'m> Iterator for BidirectionalSearch<'m> {
                 Step::SideTrack { .. } | Step::ForwardTrack { .. } | Step::BackTrack { .. } => {
                     continue;
                 }
-                Step::SkipTooDeep { .. } => break None, // Shouldn't happen ever anyway, but just in case!
+                Step::SkipTooDeep {
+                    parent,
+                    child,
+                    child_depth,
+                    ..
+                } => {
+                    break Some(BidirectionalStep::SkipTooDeep {
+                        parent,
+                        child,
+                        child_depth,
+                    });
+                }
+                Step::SkipTooMany {
+                    parent,
+                    child,
+                    child_depth,
+                    ..
+                } => {
+                    break Some(BidirectionalStep::SkipTooMany {
+                        parent,
+                        child,
+                        child_depth,
+                    });
+                }
             }
         }
     }
@@ -1125,14 +1222,20 @@ where
 /// Similar to [`shortest_distance`], but returns `true` as soon as a path is found
 /// without bothering to ensure that it is the shortest path.
 ///
+/// The search may be customized by passing a [`TraversalOptions`] object; in
+/// particular, this enables specific edges to be included or excluded.
+///
 /// # Errors
 ///
-/// Fails if the search initialization fails (see [`BidirectionalSearch::new`]).
+/// Fails with [`Error::Disallowed`] if `initial == goal`.
+///
+/// Fails with [`Error::InvalidId`] if either root is not a member of the map.
 #[allow(unused)]
 pub(crate) fn are_connected<M>(
     map: &M,
     initial: impl Atomlike,
     goal: impl Atomlike,
+    options: Option<TraversalOptions>,
 ) -> Result<bool, Error>
 where
     M: Map + Atomic,
@@ -1142,7 +1245,8 @@ where
     if initial == goal {
         return Ok(true);
     }
-    let mut search = BidirectionalSearch::new(map, initial, goal)?;
+    let mut search =
+        BidirectionalSearch::with_options(map, initial, goal, options.unwrap_or_default())?;
     for step in search {
         match step {
             BidirectionalStep::MeetAtCommon { .. } => return Ok(true),
@@ -1152,38 +1256,32 @@ where
     Ok(false)
 }
 
-/// Determines if two nodes are connected using a bidirectional breadth-first search,
-/// not counting paths via the specified edges.
+/// Counts the number of nodes connected to the root using a breadth-first search.
 ///
-/// Similar to [`shortest_distance`], but returns `true` as soon as a path is found
-/// without bothering to ensure that it is the shortest path.
+/// Returns `usize::MAX` if the count exceeds the `max_nodes` limit in `options`,
+/// if one is stipulated.
 ///
 /// # Errors
 ///
-/// Fails if the search initialization fails (see [`BidirectionalSearch::new`]).
-#[allow(unused)]
-pub(crate) fn are_connected_ignoring_edges<M>(
+/// Fails with [`Error::InvalidId`] if the root is not a member of the map.
+pub(crate) fn count_connected<M>(
     map: &M,
-    initial: impl Atomlike,
-    goal: impl Atomlike,
-    ignore_edges: &[Bond],
-) -> Result<bool, Error>
+    root: impl Atomlike,
+    options: Option<TraversalOptions>,
+) -> Result<usize, Error>
 where
     M: Map + Atomic,
 {
-    let initial = initial.as_atomlike();
-    let goal = goal.as_atomlike();
-    if initial == goal {
-        return Ok(true);
-    }
-    let mut search = BidirectionalSearch::skipping_edges(map, initial, goal, ignore_edges)?;
-    for step in search {
+    let mut traversal =
+        Traversal::with_options(map, root, BreadthFirst, options.unwrap_or_default())?;
+    for step in traversal.by_ref() {
         match step {
-            BidirectionalStep::MeetAtCommon { .. } => return Ok(true),
+            Step::SkipTooMany { .. } => return Ok(usize::MAX),
             _ => continue,
         }
     }
-    Ok(false)
+    // Traversed whole connected graph
+    Ok(traversal.visited_nodes.len() - 1)
 }
 
 #[cfg(test)]
@@ -1462,7 +1560,9 @@ mod tests {
                         explored_edges.push(edge);
                         cycle_closures.push(i);
                     }
-                    Step::ForwardTrack { .. } | Step::SideTrack { .. } => continue,
+                    Step::ForwardTrack { .. } | Step::SideTrack { .. } => {
+                        continue;
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -1526,7 +1626,9 @@ mod tests {
                         cycle_closures.push(i);
                         cycle_closure_depth = confluence_current_depth;
                     }
-                    Step::ForwardTrack { .. } | Step::SideTrack { .. } => continue,
+                    Step::ForwardTrack { .. } | Step::SideTrack { .. } => {
+                        continue;
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -1721,15 +1823,15 @@ mod tests {
             let c3: AnyAtomlike = "a8".parse()?;
             let h10: AnyAtomlike = "a11".parse()?;
             // An atom is connected to itself
-            assert!(are_connected(&m, c1, c1).unwrap());
+            assert!(are_connected(&m, c1, c1, None).unwrap());
             // Check various other connections
-            assert!(are_connected(&m, c1, c3).unwrap());
-            assert!(are_connected(&m, c1, c2).unwrap());
-            assert!(are_connected(&m, c1, h1).unwrap());
-            assert!(are_connected(&m, c2, h1).unwrap());
-            assert!(are_connected(&m, h1, "a3".parse::<Atom>()?).unwrap());
-            assert!(are_connected(&m, h10, "a6".parse::<Atom>()?).unwrap());
-            assert!(are_connected(&m, h1, h10).unwrap());
+            assert!(are_connected(&m, c1, c3, None).unwrap());
+            assert!(are_connected(&m, c1, c2, None).unwrap());
+            assert!(are_connected(&m, c1, h1, None).unwrap());
+            assert!(are_connected(&m, c2, h1, None).unwrap());
+            assert!(are_connected(&m, h1, "a3".parse::<Atom>()?, None).unwrap());
+            assert!(are_connected(&m, h10, "a6".parse::<Atom>()?, None).unwrap());
+            assert!(are_connected(&m, h1, h10, None).unwrap());
             Ok(())
         }
 
@@ -1745,19 +1847,19 @@ mod tests {
             m.delete_bond("b9".parse()?);
             // Now repeat the tests above; should get some different results
             // An atom is still connected to itself
-            assert!(are_connected(&m, c1, c1).unwrap());
+            assert!(are_connected(&m, c1, c1, None).unwrap());
             // C1 and C2 are of course now disconnected
-            assert!(!are_connected(&m, c1, c2).unwrap());
+            assert!(!are_connected(&m, c1, c2, None).unwrap());
             // The two terminal carbons are also now disconnected
-            assert!(!are_connected(&m, c1, c3).unwrap());
+            assert!(!are_connected(&m, c1, c3, None).unwrap());
             // C2 and C3 are not, however
-            assert!(are_connected(&m, c2, c3).unwrap());
+            assert!(are_connected(&m, c2, c3, None).unwrap());
             // Terminal C and its Hs are still connected
-            assert!(are_connected(&m, c1, h1).unwrap());
+            assert!(are_connected(&m, c1, h1, None).unwrap());
             // Central C and one of C1's Hs are not
-            assert!(!are_connected(&m, c2, h1).unwrap());
+            assert!(!are_connected(&m, c2, h1, None).unwrap());
             // Likewise for hydrogens at either end
-            assert!(!are_connected(&m, h1, h10).unwrap());
+            assert!(!are_connected(&m, h1, h10, None).unwrap());
             Ok(())
         }
 
@@ -1768,10 +1870,15 @@ mod tests {
             let c2: AnyAtomlike = "a5".parse()?;
             // C1 and C2 shouldn't be considered connected if we don't count the
             // bond between them
-            assert!(!are_connected_ignoring_edges(&m, c1, c2, &["b9".parse()?])?);
+            let mut opts = TraversalOptions {
+                deny_edges: vec!["b9".parse()?],
+                ..Default::default()
+            };
+            assert!(!are_connected(&m, c1, c2, Some(opts.clone()))?);
             // Using the same function but ignoring a different bond changes the
             // result back to true
-            assert!(are_connected_ignoring_edges(&m, c1, c2, &["b1".parse()?])?);
+            opts.deny_edges[0] = "b1".parse()?;
+            assert!(are_connected(&m, c1, c2, Some(opts))?);
             Ok(())
         }
 
@@ -1787,7 +1894,7 @@ mod tests {
                     m.add_bond_unchecked(BondType::Covalent { order: 1.0 }, o, h);
                 }
             }
-            assert!(!are_connected(&m, o1, o2)?);
+            assert!(!are_connected(&m, o1, o2, None)?);
             Ok(())
         }
 
@@ -1807,7 +1914,46 @@ mod tests {
                 .unwrap();
             // Connect via a hydrogen bond
             m.add_bond_unchecked(BondType::Hydrogen, o2, h1);
-            assert!(!are_connected(&m, o1, o2).unwrap());
+            assert!(!are_connected(&m, o1, o2, None).unwrap());
+            Ok(())
+        }
+    }
+    mod count_connected {
+        use super::*;
+
+        #[test]
+        fn simple_propane() -> Result<(), Error> {
+            let m: AtomMap = ron::from_str(PROPANE).unwrap();
+            let h1: AnyAtomlike = "a2".parse()?;
+            let c1: AnyAtomlike = "a1".parse()?;
+            let c2: AnyAtomlike = "a5".parse()?;
+            let c3: AnyAtomlike = "a8".parse()?;
+            let h10: AnyAtomlike = "a11".parse()?;
+            // Result should be the same regardless of which atom is picked
+            assert_eq!(count_connected(&m, c1, None)?, 10);
+            assert_eq!(count_connected(&m, c2, None)?, 10);
+            assert_eq!(count_connected(&m, c3, None)?, 10);
+            assert_eq!(count_connected(&m, h1, None)?, 10);
+            assert_eq!(count_connected(&m, h10, None)?, 10);
+            Ok(())
+        }
+
+        #[test]
+        fn disconnected_propane() -> Result<(), Error> {
+            let mut m: AtomMap = ron::from_str(PROPANE).unwrap();
+            let h1: AnyAtomlike = "a2".parse()?;
+            let c1: AnyAtomlike = "a1".parse()?;
+            let c2: AnyAtomlike = "a5".parse()?;
+            let c3: AnyAtomlike = "a8".parse()?;
+            let h10: AnyAtomlike = "a11".parse()?;
+            // Delete the C1-C2 bond
+            m.delete_bond("b9".parse()?);
+            // C1 fragment contains 4 atoms, C2 fragment 7
+            assert_eq!(count_connected(&m, c1, None)?, 3);
+            assert_eq!(count_connected(&m, c2, None)?, 6);
+            assert_eq!(count_connected(&m, c3, None)?, 6);
+            assert_eq!(count_connected(&m, h1, None)?, 3);
+            assert_eq!(count_connected(&m, h10, None)?, 6);
             Ok(())
         }
     }

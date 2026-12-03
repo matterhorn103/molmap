@@ -22,7 +22,7 @@ pub enum Error {
     /// General error returned when a disallowed operation is attempted.
     #[error("The operation was not allowed")]
     Disallowed(String),
-    /// Occurs when a number was required not to be zero but was found to be.
+    /// Occurs when a number was found to be zero when it was required not to be.
     #[error("Number is not non-zero")]
     NonZero,
     /// Occurs in the case that converting a `char` or `u8` to an [`EntityKind`] fails

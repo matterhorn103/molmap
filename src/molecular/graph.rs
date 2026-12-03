@@ -8,9 +8,14 @@
 
 //! Definition of the data structure that holds the core molecular graph.
 
+use std::collections::HashSet;
+
 use slotmap::{SecondaryMap, SlotMap};
 
 use crate::{
+    algorithms::traversal::{
+        BreadthFirst, Traversal, TraversalOptions, are_connected, count_connected,
+    },
     atomic::{AtomMap, Atomic},
     bonding::BondType,
     elements::{Element, Pseudoelement},
@@ -106,8 +111,7 @@ impl MolMap {
             .into()
     }
 
-    /// Adds a molecule to the map with the substituent as its child and the
-    /// substituent's members as its own members.
+    /// Adds a molecule to the map with the substituent as its child.
     ///
     /// # Panics
     ///
@@ -211,18 +215,69 @@ impl MolMap {
     }
 }
 
-/// The nature and ID of a new fragment created during a fragmentation event.
+/// The sort of collections a bond connects.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
-pub enum NewFragment {
-    /// A part of a molecule has been split off into a new molecule.
-    DetachedMolecule(Molecule),
-    /// A part of a substituent has been split off into a new substituent, but while the
-    /// two substituents are no longer connected by intra-substituent bonds, they remain
-    /// part of the same wider molecule.
+pub enum BondContext {
+    /// The bond connects the two molecules and does not have a parent.
+    Intermolecular,
+    /// The bond connects two substituents or bonding systems within a molecule
+    /// by their centres and has the same parent molecule.
+    Intramolecular,
+    /// The bond connects two bondables within a substituent and has the same parent
+    /// substituent.
+    Intrasubstituent,
+}
+
+/// The way in which deletion of a bond is expected to cause fragmentation.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub(crate) struct ExpectedFragmentation {
+    pub(crate) bond_context: BondContext,
+    pub(crate) molecular: bool,
+    pub(crate) substituent: bool,
+}
+
+/// The nature of a fragment created by entity deletion, and the identities of the
+/// newly created collections.
+///
+/// Here, "bridge" refers to a bridge in the graph theory sense: the only connecting
+/// edge between two sub-graphs, deletion of which disconnects the sub-graphs.
+/// Note that this is very different from the usual meaning of a bridge in chemistry,
+/// especially in the context of cycles.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub enum Fragment {
+    /// Part of a molecule has been detached to form a new molecule.
+    ///
+    /// After removal of an intramolecular, intersubstituent bridge bond, a new
+    /// molecule has been created containing the newly disconnected substituents. All
+    /// member substituents of the new molecule existed already.
+    DetachedMultipleSubstituents(Molecule),
+    /// One substituent of a molecule has been detached to form a new molecule.
+    ///
+    /// After removal of an intramolecular, intersubstituent bridge bond, a new
+    /// molecule has been created containing the newly disconnected substituent.
+    DetachedSingleSubstituent(Molecule),
+    /// Part of a substituent has been detached from a molecule along with other
+    /// substituents to form a new molecule.
+    ///
+    /// After removal of a bond within a substituent that was a bridge within both the
+    /// substituent and the molecule, a new substituent has been created containing the
+    /// newly disconnected members of the split substituent, and put into a newly
+    /// created molecule along with all the other newly disconnected substituents.
+    SplitSubstituentDetachedMultiple(Substituent, Molecule),
+    /// Part of a substituent has been detached from a molecule to form a new molecule.
+    ///
+    /// After removal of an intrasubstituent bridge bond, a new substituent has been
+    /// created containing the newly disconnected members, and put into a newly created
+    /// molecule with the new substituent as its only member substituent.
+    SplitSubstituentDetachedSingle(Substituent, Molecule),
+    /// Part of a substituent has been split into a new substituent without the creation
+    /// of a new molecule.
+    ///
+    /// The bond was a bridge within its substituent, but not with respect to the wider
+    /// molecule. After its removal, a new substituent has been created containing the
+    /// newly disconnected members of the split substituent, and put into the same
+    /// source molecule.
     SplitSubstituent(Substituent),
-    /// A part of a substituent has been split off into a new substituent in a new
-    /// molecule.
-    DetachedSubstituent(Substituent, Molecule),
 }
 
 /// Specifies whether an operation on a map should proceed if to do so would cause
@@ -248,20 +303,124 @@ pub(crate) enum DeletionResult {
     /// [`FragmentationPolicy`].
     Forbidden,
     /// The deletion was successful. No fragmentation occurred.
-    Successful,
+    Success,
     /// The deletion was successful. Fragmentation occurred as a result, and the listed
     /// fragments were created during the process.
-    Fragmented(Vec<NewFragment>),
+    Fragmented(Vec<Fragment>),
 }
 
 /// Methods for entity removal.
 impl MolMap {
-    /// Checks if removing the bond in question would cause a substituent or
-    /// molecule to fragment.
+    /// Gets the context of a bond.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::InvalidId`] if the bond is not in the map.
+    pub(crate) fn bond_context(&self, bond: Bond) -> Result<BondContext, Error> {
+        match self
+            .bond_parents
+            .get(bond.to_key())
+            .ok_or(Error::InvalidId(bond.into()))?
+        {
+            Some(collection) => match collection.resolve() {
+                ResolvedCollection::Substituent(_) => Ok(BondContext::Intrasubstituent),
+                ResolvedCollection::Molecule(_) => Ok(BondContext::Intramolecular),
+            },
+            None => Ok(BondContext::Intermolecular),
+        }
+    }
+
+    /// Determines whether a bond is a bridge (in the graph theory sense) in the given context.
     ///
     /// This is infallible – returns `false` if the bond is not in the map.
-    pub(crate) fn bond_removal_would_fragment(&self, bond: Bond) -> bool {
-        todo!()
+    ///
+    /// Here, "bridge" refers to a bridge in the graph theory sense: the only connecting
+    /// edge between two sub-graphs, deletion of which disconnects the sub-graphs.
+    /// Note that this is very different from the usual meaning of a bridge in chemistry,
+    /// especially in the context of cycles.
+    ///
+    /// The context is required as a bond can be a bridge with respect to one type of
+    /// collection but not another.
+    /// For example, it might be the only edge between two halves of a substituent, but if
+    /// both halves have connections to the rest of the molecule, it is part of a cycle on
+    /// the molecule level and not a bridge.
+    pub(crate) fn bond_is_bridge(&self, bond: Bond, context: BondContext) -> bool {
+        let mut deny_edges: Vec<Bond> = match context {
+            BondContext::Intermolecular => {
+                // Consider all edges (except the bond itself)
+                Vec::new()
+            }
+            BondContext::Intramolecular => {
+                // Don't consider intermolecular bonds
+                self.bond_parents
+                    .iter()
+                    .filter(|x| x.1.is_none())
+                    .filter_map(|x| Some(Bond::from_key(x.0)))
+                    .collect()
+            }
+            BondContext::Intrasubstituent => {
+                // Don't consider intermolecular bonds or intramolecular, intersubstituent bonds
+                self.bond_parents
+                    .iter()
+                    .filter(|x| x.1.is_none() || x.1.unwrap().kind() == EntityKind::Substituent)
+                    .filter_map(|x| Some(Bond::from_key(x.0)))
+                    .collect()
+            }
+        };
+        // Don't traverse the bond itself
+        deny_edges.push(bond);
+        let Some(bond_data) = self.data(bond) else {
+            return false;
+        };
+        let [start, end] = bond_data.partners().map(|p| match p.resolve_bondable() {
+            ResolvedBondable::Atom(atom) => atom.as_atomlike(),
+            ResolvedBondable::Pseudoatom(pseudoatom) => pseudoatom.as_atomlike(),
+        });
+        !are_connected(
+            self,
+            start,
+            end,
+            Some(TraversalOptions { deny_edges, ..Default::default()}),
+        ).expect("Bonding partners should never be the same and must be in the map if listed as bonding partners")
+    }
+
+    /// Ascertains the way in which deletion of a bond is expected to cause fragmentation.
+    ///
+    /// This is infallible – returns `None` if the bond is not in the map.
+    pub(crate) fn expected_fragmentation(&self, bond: Bond) -> Option<ExpectedFragmentation> {
+        // Simultaneously confirms that the bond is in the map
+        let bond_data = self.data(bond)?;
+        // If the bond is not a strong bond it can't be a bridge and therefore its deletion
+        // can't cause fragmentation
+        if bond_data.bond_type.is_strong() {
+            return None;
+        };
+        let context = self.bond_context(bond).ok()?;
+        match context {
+            BondContext::Intermolecular => {
+                // Deleting an intermolecular bond will never cause fragmentation
+                return None;
+            }
+            BondContext::Intramolecular => {
+                let is_bridge = self.bond_is_bridge(bond, context);
+                return Some(ExpectedFragmentation {
+                    bond_context: context,
+                    molecular: is_bridge,
+                    substituent: false,
+                });
+            }
+            BondContext::Intrasubstituent => {
+                // Could be bridging wrt the substituent but not the wider molecule
+                let is_molecular_bridge = self.bond_is_bridge(bond, BondContext::Intramolecular);
+                let is_substituent_bridge =
+                    self.bond_is_bridge(bond, BondContext::Intrasubstituent);
+                return Some(ExpectedFragmentation {
+                    bond_context: context,
+                    molecular: is_molecular_bridge,
+                    substituent: is_substituent_bridge,
+                });
+            }
+        }
     }
 
     /// Removes an atomlike from the map, as well as any bonds to it.
@@ -285,14 +444,17 @@ impl MolMap {
         };
         // Check in advance if removing any would cause fragmentation, as we don't want
         // to have to stop after deleting some already
-        if bonds.iter().any(|b| self.bond_removal_would_fragment(*b)) {
+        if bonds
+            .iter()
+            .any(|b| self.expected_fragmentation(*b).is_some())
+        {
             match policy {
                 FragmentationPolicy::Allow | FragmentationPolicy::Expect => (),
                 FragmentationPolicy::Forbid => return DeletionResult::Forbidden,
             }
         } else {
             // No fragmentation will result
-            // However, if the caller _expected_ a fragmentation, this is a problem!
+            // If the caller _expected_ a fragmentation, this is a problem!
             match policy {
                 FragmentationPolicy::Allow | FragmentationPolicy::Forbid => (),
                 FragmentationPolicy::Expect => return DeletionResult::Forbidden,
@@ -300,7 +462,7 @@ impl MolMap {
         }
         // Collect any fragments that result from deleting the bonds
         // If none occur, that's fine, it will never allocate
-        let mut fragments: Vec<NewFragment> = Vec::new();
+        let mut fragments: Vec<Fragment> = Vec::new();
         for bond in bonds {
             match self.delete_bond(bond, policy) {
                 DeletionResult::NotInMap => {
@@ -309,7 +471,7 @@ impl MolMap {
                 DeletionResult::Forbidden => {
                     unreachable!("We already confirmed this will not occur")
                 }
-                DeletionResult::Successful => (),
+                DeletionResult::Success => (),
                 DeletionResult::Fragmented(mut new_fragments) => {
                     fragments.append(&mut new_fragments)
                 }
@@ -349,7 +511,7 @@ impl MolMap {
             ResolvedAtomlike::Pseudoatom(pseudoatom) => self.inner.delete_pseudoatom(pseudoatom),
         };
         if fragments.is_empty() {
-            DeletionResult::Successful
+            DeletionResult::Success
         } else {
             DeletionResult::Fragmented(fragments)
         }
@@ -370,40 +532,203 @@ impl MolMap {
         bond: Bond,
         policy: FragmentationPolicy,
     ) -> DeletionResult {
-        // if let Some(bond_data) = self.bonds.remove(bond.into()) {
-        //     for bonding_partner in [bond_data.start, bond_data.end] {
-        //         match bonding_partner.resolve() {
-        //             ResolvedBondable::Atom(atom) => {
-        //                 let atom_data = self
-        //                     .data_mut(atom)
-        //                     .expect("Bonds are always removed before their bonding partners");
-        //                 let pos = atom_data.bonds.iter().position(|x| *x == bond).expect(
-        //                     "Bond should be listed in the bonding partner's bonds until deletion",
-        //                 );
-        //                 atom_data.bonds.remove(pos);
-        //             }
-        //             ResolvedBondable::Pseudoatom(pseudoatom) => {
-        //                 let pseudoatom_data = self
-        //                     .data_mut(pseudoatom)
-        //                     .expect("Bonds are always removed before their bonding partners");
-        //                 let pos = pseudoatom_data.bonds.iter().position(|x| *x == bond).expect(
-        //                     "Bond should be listed in the bonding partner's bonds until deletion",
-        //                 );
-        //                 pseudoatom_data.bonds.remove(pos);
-        //             }
-        //         }
-        //     }
-        //     // Remove from any collections
-        //     if let Some(sub) = self.parent_substituent(bond) {
-        //         self.remove_from_substituent(sub, bond);
-        //     }
-        //     if let Some(mol) = self.parent_molecule(bond) {
-        //         self.remove_from_molecule(mol, bond);
-        //     }
-        //     true
-        // } else {
-        //     false
-        // }
+        if !self.contains(bond) {
+            return DeletionResult::NotInMap;
+        }
+        // Check in advance if removing would cause fragmentation, as we don't want
+        // to have to stop after deleting half the references to the bond already
+        let expected_frag = self.expected_fragmentation(bond);
+        if expected_frag.is_some() {
+            match policy {
+                FragmentationPolicy::Allow | FragmentationPolicy::Expect => (),
+                FragmentationPolicy::Forbid => return DeletionResult::Forbidden,
+            }
+        } else {
+            // No fragmentation will result
+            // If the caller _expected_ a fragmentation, this is a problem!
+            match policy {
+                FragmentationPolicy::Allow | FragmentationPolicy::Forbid => (),
+                FragmentationPolicy::Expect => return DeletionResult::Forbidden,
+            }
+        }
+        // Get the data prior to deletion
+        let former_parent = self
+            .bond_parents
+            .remove(bond.to_key())
+            .expect("We know the bond exists"); // Though it might not have had a parent, in which case we get out None
+        let bond_data = self.data(bond).expect("We know the bond exists");
+        let [start, end] = bond_data.partners().map(|p| match p.resolve_bondable() {
+            ResolvedBondable::Atom(atom) => atom.as_atomlike(),
+            ResolvedBondable::Pseudoatom(pseudoatom) => pseudoatom.as_atomlike(),
+        });
+        // We delete the bond in all cases, it's the subsequent cleanup that differs
+        self.inner.delete_bond(bond);
+        // In the easy case there is no fragmentation and so nothing further to do
+        let Some(planned_frag) = expected_frag else {
+            return DeletionResult::Success;
+        };
+        // Now we know we're definitely fragmenting, and the bond therefore definitely
+        // had a parent
+        let former_parent: AnyCollection =
+            former_parent.expect("Wouldn't be fragmenting if the bond was intermolecular");
+        // Ideally we would work out which end of the bond is the smaller fragment
+        // and reassign those entities, but keep it simple for now
+        let opts = if planned_frag.molecular {
+            // Don't want to reassign anything outside of the molecule
+            TraversalOptions {
+                deny_edges: self
+                    .bond_parents
+                    .iter()
+                    .filter(|x| x.1.is_none())
+                    .filter_map(|x| Some(Bond::from_key(x.0)))
+                    .collect(),
+                ..Default::default()
+            }
+        } else {
+            // Don't want to reassign anything outside of the substituent
+            TraversalOptions {
+                allow_edges: self
+                    .bond_parents
+                    .iter()
+                    .filter(|x| x.1.unwrap() == former_parent)
+                    .filter_map(|x| Some(Bond::from_key(x.0)))
+                    .collect(),
+                ..Default::default()
+            }
+        };
+        let mut traversal = Traversal::with_options(self, end, BreadthFirst, opts).unwrap();
+        traversal.exhaust();
+        // Have to allocate so that we can mutate the map while iterating
+        let to_reassign = traversal.history(); // All visited nodes and explored edges
+        // Keep track of how many substituents are affected
+        let mut affected_subs: HashSet<Substituent> = HashSet::new();
+        // First reassign any split off members of a split substituent
+        let new_sub = if planned_frag.substituent {
+            let old_sub: Substituent = former_parent.downcast().expect(
+                "Substituent fragmentation would only occur if the bond was intrasubstituent",
+            );
+            // Make the node with the broken bond the first centre
+            let new_sub_data = SubstituentData::with_centre(end);
+            let new_sub: Substituent = self.substituents.insert(new_sub_data).into();
+            affected_subs.insert(new_sub);
+            // Re-assign atomlikes
+            for a in to_reassign.0 {
+                if self
+                    .parent_substituent(a.as_fundamental())
+                    .expect("Atomlikes must belong to a substituent")
+                    == old_sub
+                {
+                    match a.resolve() {
+                        ResolvedAtomlike::Atom(atom) => {
+                            self.atom_parents.insert(atom.to_key(), new_sub)
+                        }
+                        ResolvedAtomlike::Pseudoatom(pseudoatom) => {
+                            self.pseudoatom_parents.insert(pseudoatom.to_key(), new_sub)
+                        }
+                    };
+                    self.data_mut(new_sub).unwrap().atomlikes.push(a);
+                }
+            }
+            // Re-assign bonds
+            for b in to_reassign.1 {
+                // Only if they were also intrasubstituent
+                if let Some(sub) = self.parent_substituent(b.as_fundamental()) {
+                    // Only if they were within the same, split substituent
+                    if sub == old_sub {
+                        self.bond_parents
+                            .insert(b.to_key(), Some(new_sub.as_collection()));
+                    }
+                    self.data_mut(new_sub).unwrap().bonds.push(b);
+                }
+            }
+            Some(new_sub)
+        } else {
+            None
+        };
+        let new_mol = if planned_frag.molecular {
+            let old_mol: Molecule = match former_parent.resolve() {
+                ResolvedCollection::Substituent(substituent) => self
+                    .substituent_parents
+                    .get(substituent.to_key())
+                    .unwrap()
+                    .to_owned(),
+                ResolvedCollection::Molecule(molecule) => molecule,
+            };
+            let new_mol_data = MoleculeData::new();
+            let new_mol: Molecule = self.molecules.insert(new_mol_data).into();
+            // Re-assign atomlikes' substituents
+            for a in to_reassign.0 {
+                let sub = self
+                    .parent_substituent(a.as_fundamental())
+                    .expect("Atomlikes must belong to a substituent");
+                affected_subs.insert(sub);
+                self.substituent_parents.insert(sub.to_key(), new_mol);
+                self.data_mut(new_mol).unwrap().substituents.insert(sub);
+            }
+            // Re-assign bonds and bonds' substituents
+            for b in to_reassign.1 {
+                let parent = self
+                    .bond_parents
+                    .get(b.to_key())
+                    .unwrap()
+                    .expect("Shouldn't traverse any intermolecular bonds");
+                match parent.resolve() {
+                    ResolvedCollection::Substituent(sub) => {
+                        affected_subs.insert(sub);
+                        // Bond is intrasubstituent, so re-assign the parent substituent
+                        self.substituent_parents.insert(sub.to_key(), new_mol);
+                        self.data_mut(new_mol).unwrap().substituents.insert(sub);
+                    }
+                    ResolvedCollection::Molecule(mol) => {
+                        // Bond is intersubstituent and intramolecular, so re-assign the bond itself
+                        self.bond_parents
+                            .insert(b.to_key(), Some(new_mol.as_collection()));
+                        self.data_mut(new_mol).unwrap().bonds.insert(b);
+                    }
+                }
+            }
+            Some(new_mol)
+        } else {
+            None
+        };
+        // Options for return:
+        // DetachedMultipleSubstituents(Molecule): intramol, affected > 1
+        // DetachedSingleSubstituent(Molecule): intramol, affected == 1
+        // SplitSubstituentDetachedMultiple(Substituent, Molecule): intrasub, affected > 1
+        // SplitSubstituentDetachedSingle(Substituent, Molecule): intrasub, affected == 1
+        // SplitSubstituent(Substituent): intrasub, affected == 1, no molecular frag
+        let frag: Fragment = match planned_frag.bond_context {
+            BondContext::Intramolecular => {
+                if affected_subs.len() > 1 {
+                    Fragment::DetachedMultipleSubstituents(new_mol.unwrap())
+                } else {
+                    Fragment::DetachedSingleSubstituent(new_mol.unwrap())
+                }
+            }
+            BondContext::Intrasubstituent => {
+                if affected_subs.len() > 1 {
+                    Fragment::SplitSubstituentDetachedMultiple(new_sub.unwrap(), new_mol.unwrap())
+                } else if planned_frag.molecular {
+                    Fragment::SplitSubstituentDetachedSingle(new_sub.unwrap(), new_mol.unwrap())
+                } else {
+                    Fragment::SplitSubstituent(new_sub.unwrap())
+                }
+            }
+            BondContext::Intermolecular => {
+                unreachable!("Deletion of intermolecular shouldn't cause fragmentation")
+            }
+        };
+        DeletionResult::Fragmented(vec![frag])
+    }
+
+    /// Removes an empty substituent from the map.
+    ///
+    /// Returns whether the substituent was present in the map.
+    ///
+    /// # Errors
+    ///
+    /// Fails ([`Error::Disallowed`]) if the substituent is not actually empty.
+    fn cleanup_substituent(&mut self, substituent: Substituent) -> Result<bool, Error> {
         todo!()
     }
 
@@ -432,6 +757,17 @@ impl MolMap {
         //     }
         // }
         // self.substituents.remove(substituent.into()).is_some()
+        todo!()
+    }
+
+    /// Removes an empty molecule from the map.
+    ///
+    /// Returns whether the molecule was present in the map.
+    ///
+    /// # Errors
+    ///
+    /// Fails ([`Error::Disallowed`]) if the molecule is not actually empty.
+    fn cleanup_molecule(&mut self, molecule: Molecule) -> Result<bool, Error> {
         todo!()
     }
 
@@ -1242,7 +1578,7 @@ impl<'m> ViewMut<'m, MolMap, Atom> {
                 unreachable!("A view guarantees the validity of the corresponding ID")
             }
             DeletionResult::Forbidden => Err(Error::Fragmentation(self.id.into())),
-            DeletionResult::Successful => Ok(()),
+            DeletionResult::Success => Ok(()),
             DeletionResult::Fragmented(_) => {
                 unreachable!("Deletion caused fragmentation despite FragmentationPolicy::Forbid")
             }
@@ -1259,7 +1595,7 @@ impl<'m> ViewMut<'m, MolMap, Atom> {
     ///
     /// Fails with [`Error::Fragmentation`] if deleting the atom would _not_ result in
     /// fragmentation of a substituent or molecule.
-    pub fn delete_with_fragmentation(self) -> Result<Vec<NewFragment>, Error> {
+    pub fn delete_with_fragmentation(self) -> Result<Vec<Fragment>, Error> {
         match self
             .map
             .delete_atomlike(self.id, FragmentationPolicy::Expect)
@@ -1268,7 +1604,7 @@ impl<'m> ViewMut<'m, MolMap, Atom> {
                 unreachable!("A view guarantees the validity of the corresponding ID")
             }
             DeletionResult::Forbidden => Err(Error::Fragmentation(self.id.into())),
-            DeletionResult::Successful => {
+            DeletionResult::Success => {
                 unreachable!("Deletion caused no fragmentation despite FragmentationPolicy::Expect")
             }
             DeletionResult::Fragmented(new_fragments) => Ok(new_fragments),
@@ -1297,7 +1633,7 @@ impl<'m> ViewMut<'m, MolMap, Pseudoatom> {
                 unreachable!("A view guarantees the validity of the corresponding ID")
             }
             DeletionResult::Forbidden => Err(Error::Fragmentation(self.id.into())),
-            DeletionResult::Successful => Ok(()),
+            DeletionResult::Success => Ok(()),
             DeletionResult::Fragmented(_) => {
                 unreachable!("Deletion caused fragmentation despite FragmentationPolicy::Forbid")
             }
@@ -1314,7 +1650,7 @@ impl<'m> ViewMut<'m, MolMap, Pseudoatom> {
     ///
     /// Fails with [`Error::Fragmentation`] if deleting the pseudoatom would _not_
     /// result in fragmentation of a substituent or molecule.
-    pub fn delete_with_fragmentation(self) -> Result<Vec<NewFragment>, Error> {
+    pub fn delete_with_fragmentation(self) -> Result<Vec<Fragment>, Error> {
         match self
             .map
             .delete_atomlike(self.id, FragmentationPolicy::Expect)
@@ -1323,7 +1659,7 @@ impl<'m> ViewMut<'m, MolMap, Pseudoatom> {
                 unreachable!("A view guarantees the validity of the corresponding ID")
             }
             DeletionResult::Forbidden => Err(Error::Fragmentation(self.id.into())),
-            DeletionResult::Successful => {
+            DeletionResult::Success => {
                 unreachable!("Deletion caused no fragmentation despite FragmentationPolicy::Expect")
             }
             DeletionResult::Fragmented(new_fragments) => Ok(new_fragments),
@@ -1334,8 +1670,49 @@ impl<'m> ViewMut<'m, MolMap, Pseudoatom> {
 /// Methods on mutable bond views specific to a [`MolMap`].
 impl<'m> ViewMut<'m, MolMap, Bond> {
     /// Removes the bond from the map (but not its bonding partners).
-    pub fn delete(self) {
-        self.map.delete_bond(self.id);
+    ///
+    /// Deletion will not proceed if it would cause a substituent or molecule to
+    /// fragment into multiple disconnected parts. Should this actually be the expected
+    /// and desired result, use [`delete_with_fragmentation`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::Fragmentation`] if deleting the bond would result in
+    /// fragmentation of a substituent or molecule.
+    pub fn delete(self) -> Result<(), Error> {
+        match self.map.delete_bond(self.id, FragmentationPolicy::Forbid) {
+            DeletionResult::NotInMap => {
+                unreachable!("A view guarantees the validity of the corresponding ID")
+            }
+            DeletionResult::Forbidden => Err(Error::Fragmentation(self.id.into())),
+            DeletionResult::Success => Ok(()),
+            DeletionResult::Fragmented(_) => {
+                unreachable!("Deletion caused fragmentation despite FragmentationPolicy::Forbid")
+            }
+        }
+    }
+
+    /// Removes the bond from the map (but not its bonding partners), resulting in the
+    /// creation of at least one new substituent or molecule.
+    ///
+    /// This is the counterpart of [`delete`], which guards against fragmentation
+    /// occurring.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::Fragmentation`] if deleting the bond would _not_ result in
+    /// fragmentation of a substituent or molecule.
+    pub fn delete_with_fragmentation(self) -> Result<Vec<Fragment>, Error> {
+        match self.map.delete_bond(self.id, FragmentationPolicy::Expect) {
+            DeletionResult::NotInMap => {
+                unreachable!("A view guarantees the validity of the corresponding ID")
+            }
+            DeletionResult::Forbidden => Err(Error::Fragmentation(self.id.into())),
+            DeletionResult::Success => {
+                unreachable!("Deletion caused no fragmentation despite FragmentationPolicy::Expect")
+            }
+            DeletionResult::Fragmented(new_fragments) => Ok(new_fragments),
+        }
     }
 }
 
@@ -1386,13 +1763,19 @@ mod tests {
         let (h1, ..) = m.add_atomic(Element::H);
         let (c1, ..) = m.add_atomic(Element::C);
         assert_eq!(m.number_of::<Atom>(), 2);
-        assert!(m.delete_atom(h1).unwrap());
+        assert_eq!(
+            m.delete_atomlike(h1, FragmentationPolicy::Forbid),
+            DeletionResult::Success
+        );
         assert_eq!(m.number_of::<Atom>(), 1);
         // Make sure the correct one got deleted
         assert!(!m.contains(h1));
         assert!(m.contains(c1));
-        // Trying to delete the same atom again shouldn't panic but should return false
-        assert!(!m.delete_atom(h1).unwrap());
+        // Trying to delete the same atom again shouldn't panic but should return the correct result
+        assert_eq!(
+            m.delete_atomlike(h1, FragmentationPolicy::Forbid),
+            DeletionResult::NotInMap
+        );
     }
 
     #[test]
@@ -1400,7 +1783,10 @@ mod tests {
         let mut m = MolMap::new();
         let (et, ..) = m.add_pseudoatomic(Pseudoelement::Et);
         assert_eq!(m.number_of::<Pseudoatom>(), 1);
-        m.delete_pseudoatom(et);
+        assert_eq!(
+            m.delete_atomlike(et, FragmentationPolicy::Forbid),
+            DeletionResult::Success
+        );
         assert_eq!(m.number_of::<Pseudoatom>(), 0);
     }
 }

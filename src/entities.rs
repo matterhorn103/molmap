@@ -770,7 +770,7 @@ new_category! {
 }
 
 new_category! {
-    /// An entity that can form bonds.
+    /// A fundamental entity that can form bonds.
     Bondable {
         Atom,
         Pseudoatom,
@@ -831,6 +831,8 @@ macro_rules! impl_subset {
 impl_subset!(Atomlike < Fundamental);
 
 impl_subset!(Atomlike < Bondable);
+
+impl_subset!(Bondable < Fundamental);
 
 #[cfg(test)]
 #[allow(unused)]
